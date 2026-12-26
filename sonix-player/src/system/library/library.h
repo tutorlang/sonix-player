@@ -16,8 +16,13 @@
 // are in the order `listorder` gives, a collation this file registers and
 // nothing else defines. It groups a string by what its first character *is*
 // before comparing anything: punctuation first, then digits, then Latin, Greek,
-// Cyrillic, Japanese kana, Chinese, Korean, and anything else last. Byte order
-// would scatter those through each other.
+// Cyrillic, Japanese kana, Korean, and anything else last. Byte order would
+// scatter those through each other.
+//
+// A Chinese character is the exception: the ordering files it under its pinyin
+// (see pinyin.h), so a Chinese title sorts among the Latin names by its first
+// syllable's letter and joins the A-Z strip there, the way the stock player
+// does it. Japanese kanji share the block and are filed the same way.
 
 // Opens (creating if needed) the database and registers the collation. Safe to
 // call again; returns false if the file cannot be opened, in which case every
@@ -473,9 +478,10 @@ int library_forget_deleted(const char *const *paths, int count);
 // startup. Returns how many rows it removed.
 int library_forget_under(const char *prefix);
 
-// The ordering used everywhere (group by script, case/accent folded, leading
-// English/Italian articles skipped: "The Beatles" files under B). Exported so
-// the audiobook database can register the identical collation.
+// The ordering used everywhere (group by script, case/accent folded, Chinese
+// characters filed under their pinyin, leading English/Italian articles
+// skipped: "The Beatles" files under B). Exported so the audiobook database
+// can register the identical collation.
 int library_collate_listorder(void *unused, int len_a, const void *a, int len_b, const void *b);
 
 // Whether that leading article is skipped at all. On by default. Switched off,
@@ -489,11 +495,12 @@ void library_set_skip_articles(bool on);
 bool library_skip_articles(void);
 
 // The letter a name is filed under in an A-Z index: 'A' to 'Z' for a Latin
-// name, '#' for the empty names, the punctuation and the digits that the
-// collation files above A, and LIBRARY_INDEX_PAST_Z for everything it files
-// below Z -- Greek, Cyrillic, kana, Hangul, CJK. It follows the collation above
-// (the article skipped, the accent folded away), so a strip of letters beside a
-// list points at the rows the list really holds.
+// name or a Chinese one (the first letter of its pinyin), '#' for the empty
+// names, the punctuation and the digits that the collation files above A, and
+// LIBRARY_INDEX_PAST_Z for everything it files below Z -- Greek, Cyrillic,
+// kana, Hangul, and the characters with no pinyin reading. It follows the
+// collation above (the article skipped, the accent folded away), so a strip of
+// letters beside a list points at the rows the list really holds.
 #define LIBRARY_INDEX_PAST_Z '~'
 char library_index_letter(const char *name);
 

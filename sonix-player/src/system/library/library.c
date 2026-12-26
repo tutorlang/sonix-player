@@ -25,6 +25,7 @@
 #include "src/system/decode/apedec.h"
 #include "src/system/decode/decode.h"
 #include "src/system/library/metadata.h"
+#include "src/system/library/pinyin.h"
 #include "src/system/core/utils.h"
 
 // The schema.
@@ -448,9 +449,11 @@ static void note_damage(int rc) {
 // collation
 // ---------------------------------------------------------------------------
 
-// Groups, in the order they sort. A string is placed by its first character,
-// so "…" comes before "9 Crimes" comes before "Zappa" comes before a title in
-// kana, which comes before one in Chinese.
+// Groups, in the order they sort. A string is placed by its first folded
+// character (see fold_reader_next), so "…" comes before "9 Crimes" comes
+// before "Zappa" comes before a title in kana, which comes before one in
+// Korean. A Chinese title is not down there: its characters are filed under
+// their pinyin, so "爱" starts with an A and sits among the Latin names.
 typedef enum {
 	SORT_GROUP_EMPTY = 0,
 	SORT_GROUP_SYMBOL,
@@ -459,7 +462,7 @@ typedef enum {
 	SORT_GROUP_GREEK,
 	SORT_GROUP_CYRILLIC,
 	SORT_GROUP_KANA,	// Japanese hiragana/katakana
-	SORT_GROUP_CJK,		// Chinese (and Japanese kanji, which share the block)
+	SORT_GROUP_CJK,		// CJK ideographs the pinyin table has no reading for
 	SORT_GROUP_HANGUL,	// Korean
 	SORT_GROUP_OTHER,
 } sort_group_t;
@@ -654,6 +657,61 @@ static uint32_t fold_case(uint32_t code) {
 	return code;
 }
 
+// A text as the ordering reads it: one folded code point at a time, with a
+// Chinese character expanded into the letters of its pinyin. "爱" comes out as
+// a, i, so it compares as "ai" and files under A beside the Latin names --
+// pinyin order is alphabetical order in lower-case ASCII, which is what the
+// collation already compares.
+//
+// Everything else is what fold_case() gives: case dropped, accents reduced to
+// the letter underneath. A character the pinyin table has no reading for (the
+// other scripts, and the few ideographs without one) passes through unchanged,
+// so it keeps the group it had.
+//
+// The expansion yields one letter per call from `pending`; a syllable is at
+// most six letters, and `pending` has room for them with two to spare.
+typedef struct {
+	const char *text;
+	int length;
+	int pos;
+	char pending[8];
+	int pending_at;
+	int pending_len;
+} fold_reader_t;
+
+static void fold_reader_init(fold_reader_t *reader, const char *text, int length) {
+	reader->text = text;
+	reader->length = length;
+	reader->pos = 0;
+	reader->pending_at = 0;
+	reader->pending_len = 0;
+}
+
+static uint32_t fold_reader_next(fold_reader_t *reader) {
+	if (reader->pending_at < reader->pending_len) {
+		return (unsigned char)reader->pending[reader->pending_at++];
+	}
+
+	uint32_t code = utf8_next(reader->text, reader->length, &reader->pos);
+	if (code == 0) {
+		return 0;
+	}
+
+	const char *pinyin = pinyin_syllable(code);
+	if (pinyin) {
+		int count = 0;
+		while (pinyin[count] && count < (int)sizeof(reader->pending)) {
+			reader->pending[count] = pinyin[count];
+			count++;
+		}
+		reader->pending_at = 1;
+		reader->pending_len = count;
+		return (unsigned char)reader->pending[0];
+	}
+
+	return fold_case(code);
+}
+
 // Whether a leading article is skipped when a name is filed and compared. On by
 // default, which is what puts "The Beatles" under B.
 //
@@ -687,10 +745,11 @@ static int skip_article(const char *text, int length) {
 }
 
 // The collation the schema names. Compares group first, then folded code
-// points, then length -- so the result is a total order and SQLite is happy.
+// points -- Chinese characters expanded to their pinyin by fold_reader_next --
+// then length, so the result is a total order and SQLite is happy.
 // Non-static: the audiobook database registers the very same ordering (see
 // library.h), so "The Hobbit" files under H there just as "The Beatles" files
-// under B here.
+// under B here, and a Chinese title files under its pinyin initial there too.
 int library_collate_listorder(void *unused, int len_a, const void *a, int len_b, const void *b) {
 	(void)unused;
 
@@ -700,10 +759,14 @@ int library_collate_listorder(void *unused, int len_a, const void *a, int len_b,
 	int pos_a = skip_article(text_a, len_a);
 	int pos_b = skip_article(text_b, len_b);
 
-	uint32_t first_a = 0, first_b = 0;
-	int peek_a = pos_a, peek_b = pos_b;
-	first_a = utf8_next(text_a, len_a, &peek_a);
-	first_b = utf8_next(text_b, len_b, &peek_b);
+	fold_reader_t reader_a, reader_b;
+	fold_reader_init(&reader_a, text_a + pos_a, len_a - pos_a);
+	fold_reader_init(&reader_b, text_b + pos_b, len_b - pos_b);
+
+	// The group of the first character as the ordering sees it: after folding
+	// and after a Chinese character has become its pinyin.
+	uint32_t first_a = fold_reader_next(&reader_a);
+	uint32_t first_b = fold_reader_next(&reader_b);
 
 	sort_group_t group_a = sort_group_of(first_a);
 	sort_group_t group_b = sort_group_of(first_b);
@@ -712,9 +775,14 @@ int library_collate_listorder(void *unused, int len_a, const void *a, int len_b,
 		return group_a < group_b ? -1 : 1;
 	}
 
+	// From the start again: the first code points were only looked at for the
+	// group, and they are part of the comparison too.
+	fold_reader_init(&reader_a, text_a + pos_a, len_a - pos_a);
+	fold_reader_init(&reader_b, text_b + pos_b, len_b - pos_b);
+
 	for (;;) {
-		uint32_t code_a = utf8_next(text_a, len_a, &pos_a);
-		uint32_t code_b = utf8_next(text_b, len_b, &pos_b);
+		uint32_t code_a = fold_reader_next(&reader_a);
+		uint32_t code_b = fold_reader_next(&reader_b);
 
 		if (code_a == 0 || code_b == 0) {
 			if (code_a == code_b) {
@@ -722,9 +790,6 @@ int library_collate_listorder(void *unused, int len_a, const void *a, int len_b,
 			}
 			return code_a == 0 ? -1 : 1;
 		}
-
-		code_a = fold_case(code_a);
-		code_b = fold_case(code_b);
 
 		if (code_a != code_b) {
 			return code_a < code_b ? -1 : 1;
@@ -739,9 +804,11 @@ int library_collate_listorder(void *unused, int len_a, const void *a, int len_b,
 // Both go into a string whose plain byte order is that same order -- the group
 // as one printable digit, then the folded code points re-encoded as UTF-8,
 // whose byte order is code point order, which is exactly what the collation
-// compares. Where one string runs out first, memcmp over the shorter length
-// and then the lengths is the same answer the collation gives, and that is what
-// SQLite's BINARY collation does.
+// compares. A Chinese character is several of those code points, the letters
+// of its pinyin, each of them a single ASCII byte; the collation expands it the
+// same way (see fold_reader_next). Where one string runs out first, memcmp over
+// the shorter length and then the lengths is the same answer the collation
+// gives, and that is what SQLite's BINARY collation does.
 //
 // So "ORDER BY sortkey" answers what "ORDER BY name COLLATE listorder" answers,
 // and an ordinary index can serve it. That is the whole point: the collation is
@@ -760,21 +827,27 @@ void library_sort_key(const char *text, char *out, size_t out_size) {
 	int length = (int)strlen(text);
 	int pos = skip_article(text, length);
 
-	// The group of the first character, unfolded -- the collation looks at it
-	// before it folds anything. The enum's numbering is the order the groups
-	// sort in, and there are ten of them, so one digit says it and compares the
-	// right way round.
-	int peek = pos;
-	uint32_t first = utf8_next(text, length, &peek);
+	fold_reader_t reader;
+	fold_reader_init(&reader, text + pos, length - pos);
+
+	// The group of the first character as the ordering sees it: folded, and a
+	// Chinese character already turned into its pinyin. The enum's numbering is
+	// the order the groups sort in, and there are ten of them, so one digit
+	// says it and compares the right way round.
 	size_t at = 0;
+	uint32_t first = fold_reader_next(&reader);
 	out[at++] = (char)('0' + (int)sort_group_of(first));
 
+	// Reading again from the start: `first` was only looked at for the group,
+	// and it -- all of it, when a syllable has several letters -- belongs in
+	// the key too.
+	fold_reader_init(&reader, text + pos, length - pos);
+
 	for (;;) {
-		uint32_t code = utf8_next(text, length, &pos);
+		uint32_t code = fold_reader_next(&reader);
 		if (code == 0) {
 			break;
 		}
-		code = fold_case(code);
 
 		char encoded[4];
 		int bytes = utf8_encode(code, encoded);
@@ -800,9 +873,12 @@ static void sortkey_sql(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
 	sqlite3_result_text(ctx, key, -1, SQLITE_TRANSIENT);
 }
 
-// The same folding the collation applies, over a whole string: case dropped and
-// an accented Latin letter reduced to the letter underneath. Truncates rather
+// The case and accent folding, over a whole string: case dropped and an
+// accented Latin letter reduced to the letter underneath. Truncates rather
 // than overflows. Returns the bytes written.
+//
+// No pinyin here, unlike the ordering: search matches the characters that are
+// in the tags, and a Chinese character stays the character the user typed.
 //
 // Folding never lengthens a character -- an accented letter shrinks to one
 // byte, Cyrillic and Greek keep their two -- so a buffer the size of the input
@@ -938,8 +1014,9 @@ static void albumkey_sql(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
 	" ORDER BY COALESCE(m.disc,1), m.dis_id LIMIT 1)"
 
 // The single character a name is filed under in an A-Z index, and the group it
-// belongs to. Latin letters come back upper-cased; everything else is stored
-// as-is.
+// belongs to. A Latin letter comes back upper-cased and a Chinese character
+// comes back as the first letter of its pinyin; everything else is stored as
+// it is.
 static void index_character(const char *text, char *out, size_t out_size, int *group_out) {
 	snprintf(out, out_size, "%s", "#");
 	*group_out = SORT_GROUP_SYMBOL;
@@ -952,14 +1029,17 @@ static void index_character(const char *text, char *out, size_t out_size, int *g
 	int length = (int)strlen(text);
 	int pos = skip_article(text, length);
 	int start = pos;
+	int after = pos;
+	utf8_next(text, length, &after);
 
-	uint32_t code = utf8_next(text, length, &pos);
+	fold_reader_t reader;
+	fold_reader_init(&reader, text + pos, length - pos);
+	uint32_t code = fold_reader_next(&reader);
 	sort_group_t group = sort_group_of(code);
 	*group_out = group;
 
-	if (group == SORT_GROUP_LATIN && code < 0x80) {
-		char letter = (char)(code >= 'a' && code <= 'z' ? code - 32 : code);
-		snprintf(out, out_size, "%c", letter);
+	if (group == SORT_GROUP_LATIN && code >= 'a' && code <= 'z') {
+		snprintf(out, out_size, "%c", (char)(code - 32));
 		return;
 	}
 
@@ -969,7 +1049,7 @@ static void index_character(const char *text, char *out, size_t out_size, int *g
 	}
 
 	// Everything else is filed under the character itself.
-	int bytes = pos - start;
+	int bytes = after - start;
 	if (bytes > 0 && (size_t)bytes < out_size) {
 		memcpy(out, text + start, (size_t)bytes);
 		out[bytes] = '\0';
@@ -980,9 +1060,10 @@ static void index_character(const char *text, char *out, size_t out_size, int *g
 //
 // The key already holds the answer: its first byte is the script group and the
 // byte after it is the first folded character, which for a Latin name is the
-// lower-case letter itself. So the strip can be counted from the key the list
-// is ordered by, and the name never has to be read -- which is what lets the
-// sortkey index answer the whole ordered pass on its own.
+// lower-case letter itself and for a Chinese one is the first letter of its
+// pinyin. So the strip can be counted from the key the list is ordered by, and
+// the name never has to be read -- which is what lets the sortkey index answer
+// the whole ordered pass on its own.
 //
 // It has to agree with library_index_letter() on every name there is.
 char library_index_letter_of_key(const char *key) {
@@ -1024,14 +1105,18 @@ char library_index_letter(const char *name) {
 
 	int length = (int)strlen(name);
 	int pos = skip_article(name, length);
-	uint32_t code = utf8_next(name, length, &pos);
+	fold_reader_t reader;
+	fold_reader_init(&reader, name + pos, length - pos);
+	uint32_t code = fold_reader_next(&reader);
 
 	// '#' is the head of the list -- the empty names, the punctuation and the
 	// digits, which the collation files above A. What it is NOT is a bin for
-	// everything unusual: Greek, Cyrillic, kana, Hangul and CJK are filed BELOW
+	// everything unusual: Greek, Cyrillic, kana and Hangul are filed BELOW
 	// Z, and lumping them in with the digits would make one bucket stand for
 	// two ends of the same list. They get '~' instead, which says "past Z" and
 	// which an index leaves out rather than pointing at the wrong end.
+	// A Chinese character is not one of those: fold_reader_next has already
+	// turned it into its pinyin, and its first letter files it under A-Z.
 	sort_group_t group = sort_group_of(code);
 	if (group > SORT_GROUP_LATIN) {
 		return LIBRARY_INDEX_PAST_Z;
@@ -1040,7 +1125,6 @@ char library_index_letter(const char *name) {
 		return '#';
 	}
 
-	code = fold_case(code); // an accented letter files under the plain one
 	if (code >= 'a' && code <= 'z') {
 		return (char)(code - 32);
 	}
@@ -1134,14 +1218,27 @@ static void set_temp_directory(const char *db_path) {
 // while a query is being built: the SQL that comes out is right either way, and
 // the worst a stale read can do is order one list by the collation instead.
 static volatile bool sortkeys_ready;
+// The keys in the file were written by an older ordering and every row has to
+// be written again. Set by sortkeys_upgrade(), cleared once the worker is
+// running with backfill_all.
+static volatile bool sortkeys_dirty;
 
 static pthread_t backfill_thread;
 static bool backfill_started;
 static volatile bool backfill_stop;
+// Rewrite every key, not only the missing ones: the ordering itself changed.
+static volatile bool backfill_all;
 
 // Row ids one UPDATE covers. The same reasoning as the scan's commit batch: an
 // open transaction holds its dirty pages, and this device has ten megabytes.
 #define BACKFILL_BATCH 2000
+
+// Which algorithm wrote the keys in the file, kept in the database's PRAGMA
+// user_version. Zero is what a file from before there was a marker reports:
+// the original ordering, with Chinese filed by code point past Z.
+// SORT_KEY_VERSION is the ordering that files a Chinese character under its
+// pinyin (see fold_reader_next).
+#define SORT_KEY_VERSION 2
 
 // The tables that have the column, with the name each key is made from.
 static const struct {
@@ -1203,24 +1300,100 @@ static void build_sort_indexes(void) {
 	pthread_mutex_unlock(&db_lock);
 }
 
+// Which ordering wrote the keys in the file: PRAGMA user_version, read once as
+// the database is opened.
+static int sortkey_version(void) {
+	int version = 0;
+	sqlite3_stmt *stmt = NULL;
+	if (db && sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &stmt, NULL) == SQLITE_OK) {
+		if (sqlite3_step(stmt) == SQLITE_ROW) {
+			version = sqlite3_column_int(stmt, 0);
+		}
+		sqlite3_finalize(stmt);
+	}
+	return version;
+}
+
+// Writes the version into the file once every row carries a key of the current
+// ordering. Not before: a rewrite that is cut short -- the card pulled, the
+// player closed -- has left some rows with keys from the old ordering and some
+// with new ones, and without the old version still on file the next open would
+// take the halves for a whole. Called with db_lock held, or before the threads
+// are running.
+static void sortkeys_mark_current(void) {
+	char sql[64];
+	snprintf(sql, sizeof(sql), "PRAGMA user_version=%d", SORT_KEY_VERSION);
+	exec(sql);
+}
+
+// A file whose keys were written by an older ordering has them made again, in
+// the background: the backfill is told to rewrite every row (backfill_all),
+// and only when it has finished does it write the new version into the file.
+// The sort indexes go first, so the rewrite is not one b-tree update per row;
+// build_sort_indexes() puts them back when it is done. Until then the lists
+// sort by the collation, which is already the new ordering -- slower, but
+// right from the first open.
+//
+// Nothing is cleared here: an UPDATE over every row of MEDIA_TABLE would be
+// one transaction holding every dirty page, which is what the backfill's
+// batches exist to avoid.
+static void sortkeys_upgrade(void) {
+	if (!db || sortkey_version() >= SORT_KEY_VERSION) {
+		return;
+	}
+
+	bool have_rows = false;
+	for (size_t i = 0; i < sizeof(KEYED_TABLES) / sizeof(KEYED_TABLES[0]) && !have_rows; i++) {
+		char sql[128];
+		snprintf(sql, sizeof(sql), "SELECT 1 FROM %s LIMIT 1", KEYED_TABLES[i].table);
+		have_rows = count_rows(sql) > 0;
+	}
+	if (!have_rows) {
+		// Nothing to rewrite: an index that is only about to be filled (or a
+		// file with the tables emptied) is written by this build anyway.
+		sortkeys_mark_current();
+		return;
+	}
+
+	static const char *const DROP_SORT_INDEXES[] = {
+		"DROP INDEX IF EXISTS media_sort_idx",		 "DROP INDEX IF EXISTS media_genre_sort_idx",
+		"DROP INDEX IF EXISTS album_sort_idx",		 "DROP INDEX IF EXISTS album_group_sort_idx",
+		"DROP INDEX IF EXISTS artist_sort_idx",		 "DROP INDEX IF EXISTS album_artist_sort_idx",
+		"DROP INDEX IF EXISTS genre_sort_idx",
+	};
+	for (size_t i = 0; i < sizeof(DROP_SORT_INDEXES) / sizeof(DROP_SORT_INDEXES[0]); i++) {
+		exec(DROP_SORT_INDEXES[i]);
+	}
+
+	sortkeys_dirty = true;
+	printf("library: the sort keys predate the pinyin ordering; they will be rewritten\n");
+}
+
 static void *backfill_worker(void *arg) {
 	(void)arg;
 	thread_be_background("sortkeys");
 
 	uint32_t started_ms = now_ms();
 	int filled = 0;
+	// False when the walk stopped before the end for some other reason than a
+	// close: a scan took over, and only the scan may call the file current.
+	bool finished = true;
 
-	// The four lookup tables in one statement each: a card holds thousands of
-	// albums, not hundreds of thousands.
+	// The five lookup tables in one statement each: a card holds thousands of
+	// albums, not hundreds of thousands. When the ordering itself changed
+	// every row is rewritten, not only the ones without a key.
 	for (size_t i = 1; i < sizeof(KEYED_TABLES) / sizeof(KEYED_TABLES[0]) && !backfill_stop; i++) {
 		char sql[192];
-		snprintf(sql, sizeof(sql), "UPDATE %s SET sortkey=sortkey(%s) WHERE sortkey IS NULL", KEYED_TABLES[i].table,
-				 KEYED_TABLES[i].column);
+		snprintf(sql, sizeof(sql), "UPDATE %s SET sortkey=sortkey(%s)%s", KEYED_TABLES[i].table,
+				 KEYED_TABLES[i].column, backfill_all ? "" : " WHERE sortkey IS NULL");
 		pthread_mutex_lock(&db_lock);
 		if (db && exec(sql)) {
 			filled += sqlite3_changes(db);
 		}
 		pthread_mutex_unlock(&db_lock);
+	}
+	if (backfill_stop) {
+		finished = false;
 	}
 
 	// And the tracks a slice of row ids at a time, so the lock is never held
@@ -1235,6 +1408,7 @@ static void *backfill_worker(void *arg) {
 		// this does; and it empties the tables first, which would leave this
 		// walking row ids that mean something else now.
 		if (scan_running) {
+			finished = false;
 			break;
 		}
 		pthread_mutex_lock(&db_lock);
@@ -1255,11 +1429,19 @@ static void *backfill_worker(void *arg) {
 		}
 		pthread_mutex_unlock(&db_lock);
 	}
+	if (backfill_stop) {
+		finished = false;
+	}
 
-	if (!backfill_stop && !sortkeys_missing()) {
+	if (finished && !sortkeys_missing()) {
 		build_sort_indexes();
+		pthread_mutex_lock(&db_lock);
+		if (db) {
+			sortkeys_mark_current();
+		}
+		pthread_mutex_unlock(&db_lock);
 		sortkeys_ready = true;
-		printf("library: %d sort keys filled in in %u ms; the lists are indexed from now on\n", filled,
+		printf("library: %d sort keys written in %u ms; the lists are indexed from now on\n", filled,
 			   now_ms() - started_ms);
 	}
 	return NULL;
@@ -1267,18 +1449,24 @@ static void *backfill_worker(void *arg) {
 
 static void sortkeys_start_backfill(void) {
 	// The ordinary case: every boot but the first one after the upgrade.
-	if (!sortkeys_missing()) {
+	if (!sortkeys_dirty && !sortkeys_missing()) {
 		build_sort_indexes();
 		sortkeys_ready = true;
 		return;
 	}
 
-	printf("library: the index predates the sort keys; filling them in the background\n");
+	backfill_all = sortkeys_dirty;
+	sortkeys_dirty = false;
+	if (backfill_all) {
+		printf("library: the index was filed by an older ordering; writing the sort keys again\n");
+	} else {
+		printf("library: the index predates the sort keys; filling them in the background\n");
+	}
 	backfill_stop = false;
 	if (pthread_create(&backfill_thread, NULL, backfill_worker, NULL) == 0) {
 		backfill_started = true;
 	} else {
-		fprintf(stderr, "library: cannot fill in the sort keys; the lists keep the old ordering\n");
+		fprintf(stderr, "library: cannot write the sort keys; the lists sort by the collation instead\n");
 	}
 }
 
@@ -1399,6 +1587,7 @@ static bool db_open_file(const char *db_path) {
 	}
 	index_steps(SCHEMA_INDEXES, sizeof(SCHEMA_INDEXES) / sizeof(SCHEMA_INDEXES[0]), "index");
 
+	sortkeys_upgrade();
 	album_groups_fill();
 	album_keys_fill();
 	return true;
@@ -2954,10 +3143,11 @@ library_index_t *library_index_open(library_list_t kind, library_filter_t filter
 	// group is the first character folded -- see letter_from_key.
 	//
 	// The name otherwise. The `character` column the scan writes would be
-	// cheaper still, but on a database written by the stock player it holds a
-	// pinyin initial, which files a Chinese title under Z while this collation
-	// sorts it past Z: the counts and the list would disagree and the strip
-	// would land on the wrong rows, with the totals still adding up.
+	// cheaper still, but an index made by an older build holds the character
+	// itself there (and one written by the stock player holds a pinyin initial
+	// worked out by other rules), so the counts could disagree with the
+	// collation the list is ordered by: the strip would land on the wrong rows,
+	// with the totals still adding up.
 	bool keyed = list_uses_sortkey(kind);
 	snprintf(rows_select, sizeof(rows_select), "rowid, %s", keyed ? "sortkey" : name_column(kind));
 	list_sql(count_sql, sizeof(count_sql), "COUNT(*)", kind, filter, value, order);
@@ -5229,6 +5419,13 @@ static void full_scan_run(void) {
 	// whatever the database looked like before.
 	if (!scan_db_failed) {
 		build_sort_indexes(); // no-op unless the upgrade never got to them
+		// Every row in the file was written by this build, so the keys are of
+		// the current ordering now -- even if the file arrived with older ones.
+		pthread_mutex_lock(&db_lock);
+		if (db) {
+			sortkeys_mark_current();
+		}
+		pthread_mutex_unlock(&db_lock);
 		sortkeys_ready = true;
 	}
 

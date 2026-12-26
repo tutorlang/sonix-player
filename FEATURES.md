@@ -27,7 +27,7 @@ This is everything Sonix Player can do today, on both the **R1** and the **R3 Pr
 - **Search** across tracks, albums and artists.
 - **Sorting** - by name (A-Z or Z-A), by date added (newest or oldest first) or by year.
 - **A-Z bar** on the side when you scroll a long list.
-- **Sorting works with every alphabet**, ignores upper and lower case and accents, and skips words like "The" at the start (you can turn that off).
+- **Sorting works with every alphabet**, ignores upper and lower case and accents, files Chinese titles under their pinyin initials, and skips words like "The" at the start (you can turn that off).
 - **Albums with the same name stay apart** when they belong to different artists or folders.
 - **Split artists and genres** - a track with "A & B" or "A feat. B" shows up under both names. You choose the symbols that split them, and you can add names that must never be split.
 - **Join albums** - tracks of the same album in the same folder become one album, even if the artists are different.
