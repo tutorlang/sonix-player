@@ -1,0 +1,151 @@
+name: Build R1 firmware (pinyin sort)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: r1-pinyin-build
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: v1.3.4-pinyin.1
+  BASE_TAG: build-base-r1-stock
+  BUILD_REF: fix/zh-pinyin-sort
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    steps:
+      - name: Checkout the pinyin-sort branch
+        uses: actions/checkout@v4
+        with:
+          ref: fix/zh-pinyin-sort
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc g++ make wget curl xz-utils bzip2 gzip patch texinfo \
+            bison flex automake libtool autoconf libgmp-dev libmpfr-dev libmpc-dev \
+            zlib1g-dev pkg-config p7zip-full squashfs-tools genisoimage perl python3 \
+            ca-certificates jq file
+
+      - name: Cache toolchain, target libraries and source tarballs
+        uses: actions/cache@v4
+        with:
+          path: |
+            sonix-player/rockbox-toolchain
+            sonix-player/freetype-target
+            sonix-player/audio-target
+            sonix-player/tmp/rbdev-dl
+            sonix-player/*.tar.*
+          key: sonix-mipsel-${{ runner.os }}-${{ hashFiles('sonix-player/Makefile', 'sonix-player/rockboxdev/rockboxdev.sh') }}
+
+      - name: Fetch stock R1 firmware from draft release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ASSET_ID=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            | jq -r --arg tag "$BASE_TAG" '.[] | select(.tag_name == $tag) | .assets[] | select(.name == "r1_original.upt") | .id' | head -n 1)
+          test -n "$ASSET_ID" -a "$ASSET_ID" != "null"
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
+            -o sonix-packer/r1_original.upt \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/assets/${ASSET_ID}"
+          ls -l sonix-packer/r1_original.upt
+          sha256sum sonix-packer/r1_original.upt
+          test "$(sha256sum sonix-packer/r1_original.upt | cut -d' ' -f1)" = "0fec88bb3ad0baa55a703e4e2b1038560d4a526f0dd024d2ed037f1560ed09f9"
+
+      - name: Configure streaming keys (optional repository secrets)
+        env:
+          KEYS_INI: ${{ secrets.STREAMING_KEYS_INI }}
+          KEYS_KEY: ${{ secrets.STREAMING_KEYS_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -n "$KEYS_INI" ]; then
+            printf '%s\n' "$KEYS_INI" > sonix-player/streaming-keys.ini
+            if [ -n "$KEYS_KEY" ]; then printf '%s\n' "$KEYS_KEY" > sonix-player/streaming-keys.key; fi
+            python3 sonix-player/tools/seal_streamkeys.py seal
+            echo "streaming keys: sealed from repository secret"
+          else
+            echo "streaming keys: STREAMING_KEYS_INI secret is not set; building without keys (Tidal/Qobuz/Podcast Index/Last.fm stay disabled)"
+          fi
+
+      - name: Build sonix_player and sonix_launch (MIPS)
+        run: |
+          set -euo pipefail
+          make -C sonix-player target -j"$(nproc)"
+          ls -l sonix-player/sonix_player sonix-player/sonix_launch
+          file sonix-player/sonix_player sonix-player/sonix_launch
+
+      - name: Pack R1 image
+        run: |
+          set -euo pipefail
+          cp sonix-player/sonix_player sonix-packer/sonix_player
+          cp sonix-player/sonix_launch sonix-packer/sonix_launch
+          chmod +x sonix-packer/sonix_firmware_packer.sh
+          cd sonix-packer
+          ./sonix_firmware_packer.sh
+          ls -l r1.upt
+          sha256sum r1.upt | tee ../r1.upt.sha256
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: r1-pinyin-upt
+          path: sonix-packer/r1.upt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SHA256=$(cut -d' ' -f1 r1.upt.sha256)
+          HASKEYS="no"
+          if [ -f sonix-player/streaming-keys.key ]; then HASKEYS="yes"; fi
+          cat > body.md <<EOF
+          基于 Sonix Player v1.3.4 (\`ca8793a8\`) 加分支 \`fix/zh-pinyin-sort\` 的 HiBy R1 固件镜像。
+
+          - 中文歌名、歌手、专辑按拼音首字母与完整拼音排序，并归入 A–Z 索引条
+          - 已有媒体库第一次启动时会在后台自动重写排序键，之后列表由索引直接给出
+          - 固件：\`r1.upt\`，仅适用于 HiBy R1，请勿刷到 R3 Pro II
+          - SHA-256: \`${SHA256}\`
+          - 流媒体密钥：${HASKEYS}
+
+          说明：由 GitHub Actions 在 Ubuntu 24.04 上从源码构建（工作流 \`Build R1 firmware (pinyin sort)\`）。未内嵌流媒体密钥时 Tidal / Qobuz / Podcast Index / Last.fm 不可用，其余功能不受影响；刷机有风险，请保留 HiBy 原厂固件以便回退。
+          EOF
+          OLD=$(curl -sSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" | jq -r '.id // empty' || true)
+          if [ -n "$OLD" ]; then
+            curl -fsSL -X DELETE -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/${OLD}"
+          fi
+          RESP=$(curl -fsSL -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases" \
+            -d "$(jq -n --arg tag "$RELEASE_TAG" --arg sha "${BUILD_REF}" --rawfile body body.md '{tag_name:$tag, target_commitish:$sha, name:($tag + " - 中文拼音首字母排序 (R1)"), body:$body, draft:false, prerelease:true}')")
+          REL_ID=$(echo "$RESP" | jq -r '.id')
+          test -n "$REL_ID" -a "$REL_ID" != "null"
+          curl -fsSL -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
+            --data-binary @sonix-packer/r1.upt \
+            "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${REL_ID}/assets?name=r1.upt" > /dev/null
+          echo "RELEASE_LINK=https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
+
+      - name: Remove the temporary stock-firmware draft release
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          BASE_ID=$(curl -sSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            | jq -r --arg tag "$BASE_TAG" '.[] | select(.tag_name == $tag) | .id' | head -n 1 || true)
+          if [ -n "$BASE_ID" ] && [ "$BASE_ID" != "null" ]; then
+            curl -fsSL -X DELETE -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/${BASE_ID}"
+            curl -sSL -X DELETE -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/${GITHUB_REPOSITORY}/git/refs/tags/${BASE_TAG}" || true
+          fi
