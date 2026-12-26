@@ -115,6 +115,21 @@ jobs:
             echo "streaming keys: STREAMING_KEYS_INI secret is not set; building without keys (Tidal/Qobuz/Podcast Index/Last.fm stay disabled)"
           fi
 
+      - name: Fetch WavPack source
+        run: |
+          set -euo pipefail
+          # The Makefile still asks for wavpack-5.6.0.tar.bz2 from wavpack.com and
+          # from the GitHub release; neither exists any more (wavpack.com only
+          # keeps the latest tarball and the 5.6.0 release asset is .tar.xz).
+          # GNU tar auto-detects the compression, so storing the .tar.xz under the
+          # expected name is enough.
+          T=sonix-player/wavpack-5.6.0.tar.bz2
+          if [ ! -f "$T" ]; then
+            curl -fsSL -o "$T" "https://github.com/dbry/WavPack/releases/download/5.6.0/wavpack-5.6.0.tar.xz"
+          fi
+          ls -l "$T"
+          file "$T"
+
       - name: Build sonix_player and sonix_launch (MIPS)
         run: |
           set -euo pipefail
