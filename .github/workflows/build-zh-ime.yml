@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RELEASE_TAG: v1.3.4-pinyin.1-ime.1
+  RELEASE_TAG: v1.3.4-pinyin.1-ime.2
   BASE_TAG: build-base-r1-stock
   BUILD_REF: feat/zh-ime
 
@@ -204,7 +204,7 @@ jobs:
           cp sonix-player/sonix_launch sonix-packer/sonix_launch
           chmod +x sonix-packer/sonix_firmware_packer.sh
           cd sonix-packer
-          ./sonix_firmware_packer.sh
+          ./sonix_firmware_packer.sh --strip-debug-tools
           ls -l r1.upt
           sha256sum r1.upt | tee ../r1.upt.sha256
 
@@ -229,6 +229,7 @@ jobs:
 
           - 新增中文（拼音）键盘布局：全拼输入，候选条显示常用字与词组（最多 6 字词组），支持「中/英」切换；空格/确认键自动选第一个候选
           - 保留原有中文歌曲拼音排序与 A–Z 索引
+          - 精简版：打包时用 \`--strip-debug-tools\` 去掉原厂调试工具（约省 4.5 MB），rootfs 比上一版小，便于排查刷机卡住
           - 固件：\`r1.upt\`，仅适用于 HiBy R1，请勿刷到 R3 Pro II
           - SHA-256: \`${SHA256}\`
           - 流媒体密钥：${HASKEYS}
@@ -241,7 +242,7 @@ jobs:
           fi
           RESP=$(curl -fsSL -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases" \
-            -d "$(jq -n --arg tag "$RELEASE_TAG" --arg sha "${BUILD_REF}" --rawfile body body.md '{tag_name:$tag, target_commitish:$sha, name:($tag + " - 中文拼音输入法 (R1)"), body:$body, draft:false, prerelease:true}')")
+            -d "$(jq -n --arg tag "$RELEASE_TAG" --arg sha "${BUILD_REF}" --rawfile body body.md '{tag_name:$tag, target_commitish:$sha, name:($tag + " - 中文拼音输入法 (R1 精简版)"), body:$body, draft:false, prerelease:true}')")
           REL_ID=$(echo "$RESP" | jq -r '.id')
           test -n "$REL_ID" -a "$REL_ID" != "null"
           curl -fsSL -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
