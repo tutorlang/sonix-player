@@ -6,17 +6,19 @@
 
 - **中文拼音排序**：歌手、歌名、专辑按拼音首字母与完整拼音排序，并归入 A–Z 索引条；已有媒体库第一次启动时会在后台自动重建排序键。
 - **中文拼音键盘「中文（拼音）」**：全拼输入，候选条显示常用单字和 5 万条常用词组；边打边出词，候选可翻页；空格或确认键自动选第一个候选；「中/英」一键切换；密码框自动按英文处理。
+- **流媒体**：已内置上游 v1.3.4 的 Tidal / Qobuz / Podcast Index / Last.fm 密钥（封存进固件），播客和 Last.fm 可直接使用；Last.fm 登录在设置里扫码。
 - 其余功能沿用上游：常见音频格式、蓝牙、Wi‑Fi、AirPlay / DLNA、封面歌词等。
-- 注意：本构建**没有内置流媒体密钥**，Tidal / Qobuz / Podcast Index / Last.fm 暂不可用。
+- 说明：流媒体走的是各服务的非官方/第三方接口，可能随服务方调整而失效；VIP 与版权受限的歌曲能否播放取决于账号和服务方。
 
 ## 下载固件
 
-最新固件：[v1.3.4-pinyin.1-ime.2 - 中文拼音输入法（R1 精简版）](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-ime.2)
+最新固件：[v1.3.4-pinyin.1-ime.3 - 中文拼音输入法 + 流媒体（R1 精简版）](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-ime.3)
 
 - 文件：`r1.upt`
 - 大小：45,062,144 字节
-- SHA-256：`0127d7df0501faa55ec30be92dc756df31fd122cc5eab51a9cf05ce2d25ea910`
+- SHA-256：`c94b9f31b80ec862dc5218204fae20d57bb2a4fa21a0e0a840779b2f7cc78032`
 - ⚠️ 只适用于**海贝 R1**，不要刷到 R3 Pro II。
+- 备用：不想要流媒体可以刷 [v1.3.4-pinyin.1-ime.2](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-ime.2)（大小相同，功能只差流媒体密钥）。
 
 ## 刷机步骤
 
