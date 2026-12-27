@@ -1,0 +1,250 @@
+name: Build R1 firmware (zh pinyin IME)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-zh-ime.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: r1-ime-build
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: v1.3.4-pinyin.1-ime.1
+  BASE_TAG: build-base-r1-stock
+  BUILD_REF: feat/zh-ime
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    steps:
+      - name: Checkout the zh-ime branch
+        uses: actions/checkout@v4
+        with:
+          ref: feat/zh-ime
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc g++ make wget curl xz-utils bzip2 gzip patch texinfo \
+            bison flex automake libtool libtool-bin autoconf libgmp-dev libmpfr-dev libmpc-dev \
+            zlib1g-dev pkg-config p7zip-full squashfs-tools genisoimage perl python3 \
+            gettext gtk-doc-tools ca-certificates jq file
+
+      - name: Restore build cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            sonix-player/rockbox-toolchain
+            sonix-player/freetype-target
+            sonix-player/audio-target
+            sonix-player/tmp/rbdev-dl
+            sonix-player/*.tar.*
+          key: sonix-full-${{ runner.os }}-${{ hashFiles('sonix-player/Makefile', 'sonix-player/rockboxdev/rockboxdev.sh') }}
+          restore-keys: |
+            sonix-full-${{ runner.os }}-
+            sonix-toolchain-${{ runner.os }}-
+
+      - name: Build MIPS toolchain
+        id: toolchain
+        run: |
+          set -euo pipefail
+          if [ -x sonix-player/rockbox-toolchain/bin/mipsel-rockbox-linux-gnu-gcc ]; then
+            echo "toolchain restored from cache"
+            exit 0
+          fi
+          cd sonix-player
+          if ! ./rockboxdev/rockboxdev.sh; then
+            echo "===== Rockbox toolchain build failed; last log lines ====="
+            for f in tmp/rbdev-build/*.log; do
+              [ -f "$f" ] || continue
+              echo "----- $f"
+              tail -n 80 "$f"
+            done
+            exit 1
+          fi
+          echo "built=true" >> "$GITHUB_OUTPUT"
+
+      - name: Save toolchain cache
+        if: steps.toolchain.outputs.built == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            sonix-player/rockbox-toolchain
+            sonix-player/freetype-target
+            sonix-player/audio-target
+            sonix-player/tmp/rbdev-dl
+            sonix-player/*.tar.*
+          key: sonix-toolchain-${{ runner.os }}-${{ hashFiles('sonix-player/Makefile', 'sonix-player/rockboxdev/rockboxdev.sh') }}
+
+      - name: Fetch stock R1 firmware from draft release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ASSET_ID=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            | jq -r --arg tag "$BASE_TAG" '.[] | select(.tag_name == $tag) | .assets[] | select(.name == "r1_original.upt") | .id' | head -n 1)
+          test -n "$ASSET_ID" -a "$ASSET_ID" != "null"
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
+            -o sonix-packer/r1_original.upt \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/assets/${ASSET_ID}"
+          ls -l sonix-packer/r1_original.upt
+          sha256sum sonix-packer/r1_original.upt
+          test "$(sha256sum sonix-packer/r1_original.upt | cut -d' ' -f1)" = "0fec88bb3ad0baa55a703e4e2b1038560d4a526f0dd024d2ed037f1560ed09f9"
+
+      - name: Configure streaming keys (optional repository secrets)
+        env:
+          KEYS_INI: ${{ secrets.STREAMING_KEYS_INI }}
+          KEYS_KEY: ${{ secrets.STREAMING_KEYS_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -n "$KEYS_INI" ]; then
+            printf '%s\n' "$KEYS_INI" > sonix-player/streaming-keys.ini
+            if [ -n "$KEYS_KEY" ]; then printf '%s\n' "$KEYS_KEY" > sonix-player/streaming-keys.key; fi
+            python3 sonix-player/tools/seal_streamkeys.py seal
+            echo "streaming keys: sealed from repository secret"
+          else
+            echo "streaming keys: STREAMING_KEYS_INI secret is not set; building without keys (Tidal/Qobuz/Podcast Index/Last.fm stay disabled)"
+          fi
+
+      - name: Fetch WavPack source
+        run: |
+          set -euo pipefail
+          # The Makefile still asks for wavpack-5.6.0.tar.bz2 from wavpack.com and
+          # from the GitHub release; neither exists any more (wavpack.com only
+          # keeps the latest tarball and the 5.6.0 release asset is .tar.xz).
+          # GNU tar auto-detects the compression, so storing the .tar.xz under the
+          # expected name is enough.
+          T=sonix-player/wavpack-5.6.0.tar.bz2
+          if [ ! -f "$T" ]; then
+            curl -fsSL -o "$T" "https://github.com/dbry/WavPack/releases/download/5.6.0/wavpack-5.6.0.tar.xz"
+          fi
+          ls -l "$T"
+          file "$T"
+
+      - name: Test the pinyin dictionary on the host
+        run: |
+          set -euo pipefail
+          cat > /tmp/test_pydict.c <<'EOF'
+          #include "pydict.h"
+          #include <stdio.h>
+          #include <string.h>
+          static int fails;
+          static void expect(const char *reading, const char *want) {
+            pydict_hit_t hit;
+            char cand[PYDICT_CAND_MAX];
+            if (!pydict_lookup(reading, &hit) || pydict_candidate_count(&hit) == 0) {
+              printf("FAIL %s: no candidates\n", reading); fails++; return;
+            }
+            pydict_candidate(&hit, 0, cand, sizeof(cand));
+            if (strcmp(cand, want) != 0) { printf("FAIL %s: first is %s, want %s\n", reading, cand, want); fails++; }
+            else printf("ok %s -> %s\n", reading, cand);
+          }
+          int main(void) {
+            expect("yinyue", "音乐"); expect("yiny", "音乐"); expect("nihao", "你好");
+            expect("zhongguo", "中国"); expect("xianzai", "现在"); expect("zh", "这");
+            expect("ni", "你"); expect("nv", "女"); expect("yue", "月");
+            pydict_hit_t hit; char reading[PYDICT_READING_BYTES]; unsigned chars = 0;
+            if (!pydict_lookup_before("abc yinyue", 10, PYDICT_READING_CHARS, &hit, reading, sizeof(reading), &chars) || strcmp(reading, "yinyue") != 0 || chars != 6) {
+              printf("FAIL lookup_before: %s %u\n", reading, chars); fails++;
+            }
+            if (pydict_lookup_before("hello", 5, PYDICT_READING_CHARS, &hit, reading, sizeof(reading), &chars)) {
+              printf("FAIL hello should not match\n"); fails++;
+            }
+            printf(fails ? "FAILED %d\n" : "pydict host tests passed\n", fails);
+            return fails ? 1 : 0;
+          }
+          EOF
+          gcc -O1 -std=c99 -I sonix-player/src/system/input /tmp/test_pydict.c \
+            sonix-player/src/system/input/pydict.c sonix-player/src/system/input/pydict_data.c \
+            -o /tmp/test_pydict
+          /tmp/test_pydict
+
+      - name: Build sonix_player and sonix_launch (MIPS)
+        run: |
+          set -euo pipefail
+          make -C sonix-player target -j"$(nproc)"
+          ls -l sonix-player/sonix_player sonix-player/sonix_launch
+          file sonix-player/sonix_player sonix-player/sonix_launch
+
+      - name: Save build cache
+        if: success() && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            sonix-player/rockbox-toolchain
+            sonix-player/freetype-target
+            sonix-player/audio-target
+            sonix-player/tmp/rbdev-dl
+            sonix-player/*.tar.*
+          key: sonix-full-${{ runner.os }}-${{ hashFiles('sonix-player/Makefile', 'sonix-player/rockboxdev/rockboxdev.sh') }}
+
+      - name: Upload sonix_player binary (for the microSD dev build)
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonix-player-zh-ime
+          path: sonix-player/sonix_player
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Pack R1 image
+        run: |
+          set -euo pipefail
+          cp sonix-player/sonix_player sonix-packer/sonix_player
+          cp sonix-player/sonix_launch sonix-packer/sonix_launch
+          chmod +x sonix-packer/sonix_firmware_packer.sh
+          cd sonix-packer
+          ./sonix_firmware_packer.sh
+          ls -l r1.upt
+          sha256sum r1.upt | tee ../r1.upt.sha256
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: r1-zh-ime-upt
+          path: sonix-packer/r1.upt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SHA256=$(cut -d' ' -f1 r1.upt.sha256)
+          HASKEYS="no"
+          if [ -f sonix-player/streaming-keys.key ]; then HASKEYS="yes"; fi
+          cat > body.md <<EOF
+          基于 Sonix Player v1.3.4 (\`ca8793a8\`) 加分支 \`feat/zh-ime\`（含 \`fix/zh-pinyin-sort\` 的拼音排序改动）的 HiBy R1 固件镜像。
+
+          - 新增中文（拼音）键盘布局：全拼输入，候选条显示常用字与词组（最多 6 字词组），支持「中/英」切换；空格/确认键自动选第一个候选
+          - 保留原有中文歌曲拼音排序与 A–Z 索引
+          - 固件：\`r1.upt\`，仅适用于 HiBy R1，请勿刷到 R3 Pro II
+          - SHA-256: \`${SHA256}\`
+          - 流媒体密钥：${HASKEYS}
+
+          说明：由 GitHub Actions 在 Ubuntu 24.04 上从源码构建（工作流 \`Build R1 firmware (zh pinyin IME)\`）。词库来自 pinyin-data / phrase-pinyin-data / jieba（MIT）；刷机有风险，请保留 HiBy 原厂固件以便回退。
+          EOF
+          OLD=$(curl -sSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" | jq -r '.id // empty' || true)
+          if [ -n "$OLD" ]; then
+            curl -fsSL -X DELETE -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/${OLD}"
+          fi
+          RESP=$(curl -fsSL -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases" \
+            -d "$(jq -n --arg tag "$RELEASE_TAG" --arg sha "${BUILD_REF}" --rawfile body body.md '{tag_name:$tag, target_commitish:$sha, name:($tag + " - 中文拼音输入法 (R1)"), body:$body, draft:false, prerelease:true}')")
+          REL_ID=$(echo "$RESP" | jq -r '.id')
+          test -n "$REL_ID" -a "$REL_ID" != "null"
+          curl -fsSL -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
+            --data-binary @sonix-packer/r1.upt \
+            "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${REL_ID}/assets?name=r1.upt" > /dev/null
+          echo "RELEASE_LINK=https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
