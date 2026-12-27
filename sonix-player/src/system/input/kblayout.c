@@ -188,6 +188,17 @@ static const layout_info_t layouts[KB_LAYOUT_COUNT] = {
 						   {".,?!\'", "ABC\xc3\x86\xc3\x85", "DEF", "GHI", "JKL", "MNO\xc3\x98", "PQRS", "TUV",
 							"WXYZ"},
 						   "Norsk"},
+	// Chinese types pinyin on the Latin rows and picks characters and words from
+	// the candidate strip above them: the dictionary and the matching are in
+	// pydict.c. The rows are the English ones, and the mode key of the keyboard
+	// switches the layout between pinyin and plain Latin letters. The name is
+	// the layout's own, like the others.
+	[KB_LAYOUT_CHINESE] = {"\xe4\xb8\xad\xe6\x96\x87\xef\xbc\x88\xe6\x8b\xbc\xe9\x9f\xb3\xef\xbc\x89",
+						   {"qwertyuiop", "asdfghjkl", "zxcvbnm"},
+						   {"QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"},
+						   {T9_LATIN_LOWER},
+						   {T9_LATIN_UPPER},
+						   "\xe7\xae\x80\xe4\xbd\x93\xe4\xb8\xad\xe6\x96\x87"},
 };
 
 // The letters a held key offers, the way a phone keyboard does: one entry per
@@ -235,7 +246,7 @@ static const struct {
 // The config file keeps names, not indices.
 static const char *const layout_keys[KB_LAYOUT_COUNT] = {"english", "italian", "german", "spanish",	 "french", "russian",
 														 "ukrainian", "dutch",   "polish",  "portuguese", "czech", "japanese",
-														 "norwegian"};
+														 "norwegian", "chinese"};
 
 static uint8_t in_use[KB_LAYOUT_COUNT];
 static uint8_t in_use_n;

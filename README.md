@@ -1,4 +1,4 @@
-﻿# Sonix Player
+# Sonix Player
 
 > [!Note]
 > Huge thanks for Jepl4r/M4ttia for being the one to start this project!
@@ -508,6 +508,8 @@ python3 tools/tz_rules.py > src/system/device/tzrules.c
 python3 tools/charge_zap.py
 
 python3 tools/gen_jpdict.py path/to/lv_ime_jp_lite.c
+
+python3 tools/gen_pydict.py path/to/pinyin.txt path/to/large_pinyin.txt path/to/jieba/dict.txt
 ```
 
 The Japanese dictionary is the default one of `lv_ime_jp_lite.c`
@@ -516,6 +518,15 @@ includes SKK-JISYO.S (https://github.com/skk-dev). The notices at the top of
 `lv_ime_jp_lite.c`, which give both under the GNU General Public License version 3,
 are copied into `jpdict_data.c` as they are, and the script records the exact
 upstream there.
+
+The Chinese dictionary is built from three MIT licensed data sets:
+mozillazg/pinyin-data (readings, with kHanyuPinlu.txt for the common readings of
+the commonest 3,800 characters), mozillazg/phrase-pinyin-data
+(phrase-pinyin-data's large_pinyin.txt, the 50,000 commonest words) and
+fxsjy/jieba (the word frequencies that order the candidates). Their notices are
+copied into `pydict_data.c` and the script records the exact upstreams and file
+hashes there. `kHanyuPinlu.txt` and `large_pinyin.txt` live next to `pinyin.txt`
+in the two pinyin-data repositories.
 
 
 ## Source code tree
@@ -586,7 +597,7 @@ sonix-player/
 │   │   │   ├── ebook/               EPUB parsing: zip, XML, XHTML, CSS, OPF, arenas
 │   │   │   ├── gearboy/             the emulator's glue: input, ROM database, save states
 │   │   │   ├── image/               JPEG and PNG decoder
-│   │   │   ├── input/               key mapping, keyboard layouts, Japanese kana and kanji input
+│   │   │   ├── input/               key mapping, keyboard layouts, Japanese kana and kanji input, Chinese pinyin input
 │   │   │   ├── lastfm/              last.fm scrobbling
 │   │   │   ├── library/             index, tag reading, cover art, playlists, audiobooks, lyrics and
 │   │   │   │                        LRCLIB, play counts
