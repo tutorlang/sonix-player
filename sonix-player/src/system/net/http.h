@@ -60,6 +60,13 @@ bool http_get_ex(const char *url, const char *extra_headers, bool want_error_bod
 // overwritten by the next request on the same thread, so copy it immediately.
 const char *http_last_final_url(void);
 
+// The Set-Cookie headers from this thread's last request, as
+// "name=value; name=value" (attributes are dropped), or an empty string. The
+// NetEase QR login answers 803 with the session in Set-Cookie rather than in
+// the JSON, so there is no other way to read it. Per thread and valid until
+// the next request on the same thread, like http_last_final_url().
+const char *http_last_set_cookie(void);
+
 // ---------------------------------------------------------------------------
 // Requests that are not GET
 //

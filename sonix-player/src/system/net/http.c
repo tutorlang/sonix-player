@@ -38,7 +38,47 @@ static __thread char last_error[192];
 // http_last_final_url() in http.h.
 static __thread char last_final_url[2600];
 
+// Cookies from the last response on this thread, name=value only. See
+// http_last_set_cookie() in http.h.
+static __thread char last_set_cookie[1536];
+
 const char *http_last_final_url(void) { return last_final_url; }
+const char *http_last_set_cookie(void) { return last_set_cookie; }
+
+// Appends every Set-Cookie line in `headers` to last_set_cookie, keeping only
+// the name=value part. Called for each response, so redirect hops accumulate
+// too. http_request() clears the buffer before starting.
+static void capture_set_cookie(const char *headers) {
+	const char *line = headers;
+	while (line && *line) {
+		const char *eol = strstr(line, "\r\n");
+		size_t len = eol ? (size_t)(eol - line) : strlen(line);
+		if (len > 11 && strncasecmp(line, "Set-Cookie:", 11) == 0) {
+			const char *value = line + 11;
+			size_t value_len = len - 11;
+			while (value_len && (*value == ' ' || *value == '\t')) {
+				value++;
+				value_len--;
+			}
+			const char *semi = memchr(value, ';', value_len);
+			size_t n = semi ? (size_t)(semi - value) : value_len;
+			size_t used = strlen(last_set_cookie);
+			if (n > 0 && used + n + 3 < sizeof(last_set_cookie)) {
+				if (used) {
+					memcpy(last_set_cookie + used, "; ", 2);
+					used += 2;
+				}
+				memcpy(last_set_cookie + used, value, n);
+				used += n;
+				last_set_cookie[used] = '\0';
+			}
+		}
+		if (!eol) {
+			break;
+		}
+		line = eol + 2;
+	}
+}
 
 static void clear_last_error(void) {
 	last_error[0] = '\0';
@@ -689,6 +729,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	int lead_len = 0;
 	int status = read_headers(&conn, headers, sizeof(headers), lead, sizeof(lead), &lead_len);
 	*status_out = status;
+	capture_set_cookie(headers);
 
 	if (status >= 300 && status < 400) {
 		location[0] = '\0';
@@ -794,6 +835,7 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *ou
 	}
 
 	clear_last_error();
+	last_set_cookie[0] = '\0';
 
 	char current[2600];
 	snprintf(current, sizeof(current), "%s", url);

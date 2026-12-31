@@ -1,0 +1,573 @@
+#include "netease.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#include "src/system/core/config.h"
+#include "src/system/core/json.h"
+#include "src/system/net/http.h"
+
+#define API_HOST "https://music.163.com"
+#define API_TIMEOUT_SECS 25
+#define API_BODY_LIMIT (512u * 1024u)
+#define SESSION_FILE "netease_session.ini"
+
+static char music_u[768];
+static char csrf[128];
+static char user_id[32];
+static char display_name[128];
+static __thread char last_error[192];
+
+static void clear_error(void) { last_error[0] = '\0'; }
+
+static void set_error(const char *what) { snprintf(last_error, sizeof(last_error), "%s", what ? what : ""); }
+
+const char *netease_last_error(void) { return last_error[0] ? last_error : ""; }
+
+static void session_path(char *out, size_t size) {
+	out[0] = '\0';
+	const char *cfg = config_path();
+	if (!cfg || !cfg[0]) {
+		return;
+	}
+	const char *slash = strrchr(cfg, '/');
+	if (slash) {
+		snprintf(out, size, "%.*s/%s", (int)(slash - cfg), cfg, SESSION_FILE);
+	} else {
+		snprintf(out, size, "%s", SESSION_FILE);
+	}
+}
+
+static void save_session(void) {
+	char path[600];
+	session_path(path, sizeof(path));
+	if (!path[0]) {
+		return;
+	}
+	char tmp[640];
+	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	FILE *f = fopen(tmp, "w");
+	if (!f) {
+		fprintf(stderr, "netease: cannot save the session to %s\n", tmp);
+		return;
+	}
+	fprintf(f, "music_u=%s\n", music_u);
+	fprintf(f, "csrf=%s\n", csrf);
+	fprintf(f, "uid=%s\n", user_id);
+	fprintf(f, "nickname=%s\n", display_name);
+	bool ok = fclose(f) == 0;
+	if (!ok || rename(tmp, path) != 0) {
+		fprintf(stderr, "netease: the session was not saved\n");
+		remove(tmp);
+	}
+}
+
+static void load_session(void) {
+	char path[600];
+	session_path(path, sizeof(path));
+	if (!path[0]) {
+		return;
+	}
+	FILE *f = fopen(path, "r");
+	if (!f) {
+		return;
+	}
+	char line[1024];
+	while (fgets(line, sizeof(line), f)) {
+		line[strcspn(line, "\r\n")] = '\0';
+		char *eq = strchr(line, '=');
+		if (!eq) {
+			continue;
+		}
+		*eq = '\0';
+		const char *key = line;
+		const char *value = eq + 1;
+		if (strcmp(key, "music_u") == 0) {
+			snprintf(music_u, sizeof(music_u), "%s", value);
+		} else if (strcmp(key, "csrf") == 0) {
+			snprintf(csrf, sizeof(csrf), "%s", value);
+		} else if (strcmp(key, "uid") == 0) {
+			snprintf(user_id, sizeof(user_id), "%s", value);
+		} else if (strcmp(key, "nickname") == 0) {
+			snprintf(display_name, sizeof(display_name), "%s", value);
+		}
+	}
+	fclose(f);
+}
+
+void netease_init(void) {
+	load_session();
+	printf("netease: %s\n", netease_logged_in() ? "saved session" : "no session");
+}
+
+bool netease_logged_in(void) { return music_u[0] != '\0'; }
+
+const char *netease_display_name(void) { return display_name; }
+
+void netease_logout(void) {
+	music_u[0] = '\0';
+	csrf[0] = '\0';
+	user_id[0] = '\0';
+	display_name[0] = '\0';
+	char path[600];
+	session_path(path, sizeof(path));
+	if (path[0]) {
+		remove(path);
+	}
+	printf("netease: session closed\n");
+}
+
+// name=value pairs out of a Set-Cookie jar or a "cookie" JSON string.
+static bool cookie_value(const char *jar, const char *name, char *out, size_t size) {
+	if (!jar || !name || !out || size == 0) {
+		return false;
+	}
+	out[0] = '\0';
+	size_t name_len = strlen(name);
+	const char *p = jar;
+	while (p && *p) {
+		while (*p == ' ' || *p == ';' || *p == '\t') {
+			p++;
+		}
+		const char *end = strchr(p, ';');
+		size_t len = end ? (size_t)(end - p) : strlen(p);
+		const char *eq = memchr(p, '=', len);
+		if (eq && (size_t)(eq - p) == name_len && strncasecmp(p, name, name_len) == 0) {
+			const char *value = eq + 1;
+			size_t value_len = len - (size_t)(value - p);
+			while (value_len && (value[value_len - 1] == ' ' || value[value_len - 1] == '\t' ||
+								 value[value_len - 1] == '\r' || value[value_len - 1] == '\n')) {
+				value_len--;
+			}
+			if (value_len < size) {
+				memcpy(out, value, value_len);
+				out[value_len] = '\0';
+				return out[0] != '\0';
+			}
+			return false;
+		}
+		if (!end) {
+			break;
+		}
+		p = end + 1;
+	}
+	return false;
+}
+
+static void build_headers(char *out, size_t size) {
+	if (music_u[0]) {
+		snprintf(out, size, "Cookie: MUSIC_U=%s; __csrf=%s\r\nReferer: https://music.163.com/\r\n", music_u, csrf);
+	} else {
+		snprintf(out, size, "Referer: https://music.163.com/\r\n");
+	}
+}
+
+// GET a first-party API path and parse the JSON body. The HTTP status must be
+// 200; service-level code checks are left to the caller because the login poll
+// uses 800/801/802/803 as ordinary answers.
+static bool api_get(const char *path, char **body, json_doc_t *doc, int *status_out) {
+	clear_error();
+	char url[1800];
+	snprintf(url, sizeof(url), "%s%s", API_HOST, path);
+	char headers[1200];
+	build_headers(headers, sizeof(headers));
+
+	http_req_t req = {
+		.extra_headers = headers,
+		.want_error_body = true,
+		.allow_empty_body = true,
+	};
+	size_t len = 0;
+	int status = 0;
+	if (!http_request(url, &req, body, &len, API_BODY_LIMIT, API_TIMEOUT_SECS, &status)) {
+		const char *why = http_last_error();
+		set_error(why && why[0] ? why : "无法连接网易云");
+		return false;
+	}
+	if (status_out) {
+		*status_out = status;
+	}
+	if (!json_parse(*body, doc)) {
+		free(*body);
+		*body = NULL;
+		set_error("网易云返回了无法解析的数据");
+		return false;
+	}
+	return true;
+}
+
+static void api_done(char *body, json_doc_t *doc) {
+	json_free(doc);
+	free(body);
+}
+
+static void note_api_message(const json_doc_t *doc, int root, long code) {
+	char message[192] = "";
+	if (json_obj_str(doc, root, "message", message, sizeof(message)) && message[0]) {
+		set_error(message);
+		return;
+	}
+	if (json_obj_str(doc, root, "msg", message, sizeof(message)) && message[0]) {
+		set_error(message);
+		return;
+	}
+	char text[96];
+	snprintf(text, sizeof(text), "网易云返回错误（%ld）", code);
+	set_error(text);
+}
+
+static void join_artists(const json_doc_t *doc, int array, char *out, size_t size) {
+	if (!out || size == 0) {
+		return;
+	}
+	out[0] = '\0';
+	int count = json_len(doc, array);
+	size_t used = 0;
+	for (int i = 0; i < count; i++) {
+		char name[128] = "";
+		if (!json_obj_str(doc, json_at(doc, array, i), "name", name, sizeof(name)) || !name[0]) {
+			continue;
+		}
+		size_t len = strlen(name);
+		if (used + (used ? 3 : 0) + len + 1 > size) {
+			break;
+		}
+		if (used) {
+			memcpy(out + used, " / ", 3);
+			used += 3;
+		}
+		memcpy(out + used, name, len);
+		used += len;
+		out[used] = '\0';
+	}
+}
+
+int netease_search(const char *query, netease_track_t *out, int max) {
+	clear_error();
+	if (!query || !query[0] || !out || max <= 0) {
+		set_error("搜索内容为空");
+		return -1;
+	}
+	char encoded[768];
+	if (!http_url_encode(query, encoded, sizeof(encoded)) || !encoded[0]) {
+		set_error("搜索内容太长");
+		return -1;
+	}
+	if (max > NETEASE_MAX_TRACKS) {
+		max = NETEASE_MAX_TRACKS;
+	}
+	char path[1400];
+	snprintf(path, sizeof(path), "/api/search/get/web?s=%s&type=1&limit=%d&offset=0", encoded, max);
+
+	char *body = NULL;
+	json_doc_t doc;
+	int status = 0;
+	if (!api_get(path, &body, &doc, &status)) {
+		return -1;
+	}
+	int root = json_root(&doc);
+	long code = json_obj_long(&doc, root, "code", 200);
+	if (code != 200) {
+		note_api_message(&doc, root, code);
+		api_done(body, &doc);
+		return -1;
+	}
+
+	int result = json_get(&doc, root, "result");
+	int songs = result >= 0 ? json_get(&doc, result, "songs") : -1;
+	int count = json_len(&doc, songs);
+	if (count > max) {
+		count = max;
+	}
+	int written = 0;
+	for (int i = 0; i < count; i++) {
+		int song = json_at(&doc, songs, i);
+		long long id = json_obj_llong(&doc, song, "id", 0);
+		char title[NETEASE_TITLE_MAX] = "";
+		if (id <= 0 || !json_obj_str(&doc, song, "name", title, sizeof(title)) || !title[0]) {
+			continue;
+		}
+		netease_track_t *t = &out[written];
+		memset(t, 0, sizeof(*t));
+		t->id = id;
+		snprintf(t->title, sizeof(t->title), "%s", title);
+
+		int artists = json_get(&doc, song, "artists");
+		if (artists < 0) {
+			artists = json_get(&doc, song, "ar");
+		}
+		join_artists(&doc, artists, t->artist, sizeof(t->artist));
+
+		int album = json_get(&doc, song, "album");
+		if (album < 0) {
+			album = json_get(&doc, song, "al");
+		}
+		if (album >= 0) {
+			json_obj_str(&doc, album, "name", t->album, sizeof(t->album));
+			json_obj_str(&doc, album, "picUrl", t->cover, sizeof(t->cover));
+		}
+
+		long duration = json_obj_long(&doc, song, "duration", 0);
+		if (duration <= 0) {
+			duration = json_obj_long(&doc, song, "dt", 0);
+		}
+		t->duration = (int)((duration + 500) / 1000);
+		written++;
+	}
+
+	api_done(body, &doc);
+	return written;
+}
+
+static void upgrade_audio_scheme(const char *url, char *out, size_t size) {
+	if (strncmp(url, "http://", 7) == 0 && strstr(url, ".music.126.net")) {
+		snprintf(out, size, "https://%s", url + 7);
+	} else {
+		snprintf(out, size, "%s", url);
+	}
+}
+
+bool netease_song_url(long long id, char *url, size_t url_size, char *type, size_t type_size) {
+	clear_error();
+	if (id <= 0 || !url || url_size == 0) {
+		set_error("无效的歌曲");
+		return false;
+	}
+	char path[256];
+	snprintf(path, sizeof(path), "/api/song/enhance/player/url?ids=%%5B%lld%%5D&br=128000", id);
+
+	char *body = NULL;
+	json_doc_t doc;
+	int status = 0;
+	if (!api_get(path, &body, &doc, &status)) {
+		return false;
+	}
+	int root = json_root(&doc);
+	int data = json_get(&doc, root, "data");
+	int item = json_at(&doc, data, 0);
+	if (item < 0) {
+		note_api_message(&doc, root, json_obj_long(&doc, root, "code", 0));
+		api_done(body, &doc);
+		return false;
+	}
+	long code = json_obj_long(&doc, item, "code", 0);
+	char found[NETEASE_URL_MAX] = "";
+	char kind[16] = "";
+	json_obj_str(&doc, item, "url", found, sizeof(found));
+	json_obj_str(&doc, item, "type", kind, sizeof(kind));
+	int trial = json_get(&doc, item, "freeTrialInfo");
+	bool trial_only = trial >= 0 && trial < doc.count && doc.toks[trial].type != JSON_NULL;
+	if (code != 200 || !found[0]) {
+		set_error(code == 404 ? "网易云没有这首歌的音源" : "这首歌没有可用音源（可能需要登录或会员）");
+		api_done(body, &doc);
+		return false;
+	}
+	if (trial_only) {
+		set_error("只能试听片段，需要登录或会员才能完整播放");
+		api_done(body, &doc);
+		return false;
+	}
+	if (strcmp(kind, "mp3") != 0 && strcmp(kind, "flac") != 0) {
+		char text[96];
+		snprintf(text, sizeof(text), "暂不支持这种音质格式（%s）", kind[0] ? kind : "未知");
+		set_error(text);
+		api_done(body, &doc);
+		return false;
+	}
+	char secure[NETEASE_URL_MAX];
+	upgrade_audio_scheme(found, secure, sizeof(secure));
+	if ((size_t)snprintf(url, url_size, "%s", secure) >= url_size) {
+		set_error("音源地址太长");
+		api_done(body, &doc);
+		return false;
+	}
+	if (type && type_size) {
+		snprintf(type, type_size, "%s", kind);
+	}
+	api_done(body, &doc);
+	return true;
+}
+
+bool netease_song_cover(long long id, char *out, size_t size) {
+	if (!out || size == 0) {
+		return false;
+	}
+	out[0] = '\0';
+	if (id <= 0) {
+		return false;
+	}
+	char path[256];
+	snprintf(path, sizeof(path), "/api/song/detail/?id=%lld&ids=%%5B%lld%%5D", id, id);
+	char *body = NULL;
+	json_doc_t doc;
+	int status = 0;
+	if (!api_get(path, &body, &doc, &status)) {
+		return false;
+	}
+	int root = json_root(&doc);
+	int songs = json_get(&doc, root, "songs");
+	int song = json_at(&doc, songs, 0);
+	bool ok = false;
+	if (song >= 0) {
+		int album = json_get(&doc, song, "al");
+		if (album < 0) {
+			album = json_get(&doc, song, "album");
+		}
+		ok = album >= 0 && json_obj_str(&doc, album, "picUrl", out, size) && out[0];
+	}
+	api_done(body, &doc);
+	return ok;
+}
+
+bool netease_song_lyric(long long id, char *out, size_t size) {
+	if (!out || size == 0) {
+		return false;
+	}
+	out[0] = '\0';
+	if (id <= 0) {
+		return false;
+	}
+	char path[256];
+	snprintf(path, sizeof(path), "/api/song/lyric?id=%lld&lv=-1&kv=-1&tv=-1", id);
+	char *body = NULL;
+	json_doc_t doc;
+	int status = 0;
+	if (!api_get(path, &body, &doc, &status)) {
+		return false;
+	}
+	int root = json_root(&doc);
+	int lrc = json_get(&doc, root, "lrc");
+	bool ok = lrc >= 0 && json_obj_str(&doc, lrc, "lyric", out, size) && out[0];
+	api_done(body, &doc);
+	return ok;
+}
+
+bool netease_login_begin(char *key, size_t key_size) {
+	clear_error();
+	if (!key || key_size == 0) {
+		set_error("登录参数无效");
+		return false;
+	}
+	key[0] = '\0';
+	char *body = NULL;
+	json_doc_t doc;
+	int status = 0;
+	if (!api_get("/api/login/qrcode/unikey?type=3", &body, &doc, &status)) {
+		return false;
+	}
+	int root = json_root(&doc);
+	long code = json_obj_long(&doc, root, "code", 0);
+	char found[NETEASE_LOGIN_KEY_MAX] = "";
+	json_obj_str(&doc, root, "unikey", found, sizeof(found));
+	bool valid = code == 200 && found[0] && strlen(found) > 8 && strlen(found) < key_size;
+	for (size_t i = 0; valid && found[i]; i++) {
+		char c = found[i];
+		valid = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-';
+	}
+	if (!valid) {
+		note_api_message(&doc, root, code);
+		api_done(body, &doc);
+		return false;
+	}
+	snprintf(key, key_size, "%s", found);
+	api_done(body, &doc);
+	return true;
+}
+
+static bool refresh_profile(void) {
+	char *body = NULL;
+	json_doc_t doc;
+	int status = 0;
+	if (!api_get("/api/w/nuser/account/get", &body, &doc, &status)) {
+		return false;
+	}
+	int root = json_root(&doc);
+	long code = json_obj_long(&doc, root, "code", 200);
+	int profile = json_get(&doc, root, "profile");
+	if (code != 200 || profile < 0) {
+		set_error("网易云未登录");
+		api_done(body, &doc);
+		return false;
+	}
+	long long uid = json_obj_llong(&doc, profile, "userId", 0);
+	char name[128] = "";
+	json_obj_str(&doc, profile, "nickname", name, sizeof(name));
+	if (uid <= 0 || !name[0]) {
+		set_error("无法读取网易云账号");
+		api_done(body, &doc);
+		return false;
+	}
+	snprintf(user_id, sizeof(user_id), "%lld", uid);
+	snprintf(display_name, sizeof(display_name), "%s", name);
+	save_session();
+	api_done(body, &doc);
+	return true;
+}
+
+netease_login_state_t netease_login_poll(const char *key) {
+	clear_error();
+	if (!key || !key[0]) {
+		set_error("二维码已失效");
+		return NETEASE_LOGIN_ERROR;
+	}
+	char path[512];
+	snprintf(path, sizeof(path), "/api/login/qrcode/client/login?type=3&key=%s", key);
+
+	char *body = NULL;
+	json_doc_t doc;
+	int status = 0;
+	if (!api_get(path, &body, &doc, &status)) {
+		return NETEASE_LOGIN_ERROR;
+	}
+	// Read the captured cookies before any other request can overwrite them.
+	char jar[1536];
+	snprintf(jar, sizeof(jar), "%s", http_last_set_cookie());
+
+	int root = json_root(&doc);
+	long code = json_obj_long(&doc, root, "code", 0);
+	if (code == 800) {
+		api_done(body, &doc);
+		return NETEASE_LOGIN_EXPIRED;
+	}
+	if (code == 801) {
+		api_done(body, &doc);
+		return NETEASE_LOGIN_WAITING;
+	}
+	if (code == 802) {
+		api_done(body, &doc);
+		return NETEASE_LOGIN_SCANNED;
+	}
+	if (code != 803) {
+		note_api_message(&doc, root, code);
+		api_done(body, &doc);
+		return NETEASE_LOGIN_ERROR;
+	}
+
+	char found_music[sizeof(music_u)] = "";
+	char found_csrf[sizeof(csrf)] = "";
+	if (!cookie_value(jar, "MUSIC_U", found_music, sizeof(found_music))) {
+		char json_cookie[1536] = "";
+		if (json_obj_str(&doc, root, "cookie", json_cookie, sizeof(json_cookie))) {
+			cookie_value(json_cookie, "MUSIC_U", found_music, sizeof(found_music));
+			cookie_value(json_cookie, "__csrf", found_csrf, sizeof(found_csrf));
+		}
+	} else {
+		cookie_value(jar, "__csrf", found_csrf, sizeof(found_csrf));
+	}
+	if (!found_music[0]) {
+		set_error("登录成功但没有收到会话，请重试");
+		api_done(body, &doc);
+		return NETEASE_LOGIN_ERROR;
+	}
+	snprintf(music_u, sizeof(music_u), "%s", found_music);
+	snprintf(csrf, sizeof(csrf), "%s", found_csrf);
+	save_session();
+	api_done(body, &doc);
+
+	// Nickname is cosmetic: a failed profile request must not undo the login.
+	refresh_profile();
+	clear_error();
+	return NETEASE_LOGIN_OK;
+}

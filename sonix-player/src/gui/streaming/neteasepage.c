@@ -1,0 +1,637 @@
+#include "neteasepage.h"
+
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "src/gui/fonts/fonts.h"
+#include "src/gui/nowplaying/player.h"
+#include "src/gui/shell/confirm.h"
+#include "src/gui/shell/icons.h"
+#include "src/gui/shell/keyboard.h"
+#include "src/gui/shell/settingsrow.h"
+#include "src/gui/shell/switcher.h"
+#include "src/gui/shell/theme.h"
+#include "src/gui/shell/toast.h"
+#include "src/system/core/utils.h"
+#include "src/system/playback/device_state.h"
+#include "src/system/streaming/netease.h"
+#include "src/system/streaming/neteasecache.h"
+
+// NetEase, front end.
+//
+// One worker thread handles every network operation: search, resolving and
+// downloading a song, and the two halves of QR sign-in. Results come back to
+// the GUI thread through gui_post() with a heap-allocated result, so a late
+// answer cannot overwrite one that has not been read yet.
+//
+// Playback is deliberately simple in this first version: the whole song is
+// downloaded first (a 128 kbps MP3 is a few megabytes, a few seconds on Wi-Fi)
+// and then handed to the normal local-file player. Lyrics, cover and tags are
+// written beside it as sidecars, so the player's own lyrics and cover readers
+// work unchanged.
+
+#define SEARCH_LIMIT 30
+#define LOGIN_LIFETIME_SECS 300
+#define LOGIN_POLL_EVERY_SECS 2
+
+lv_obj_t *netease_screen;
+
+static lv_obj_t *account_value;
+static lv_obj_t *search_screen;
+static lv_obj_t *search_field;
+static keyboard_t *search_keyboard;
+static lv_obj_t *list_screen;
+static lv_obj_t *list_container;
+static lv_obj_t *list_empty;
+static lv_obj_t *login_screen;
+static lv_obj_t *login_qr;
+static lv_obj_t *login_message;
+static lv_obj_t *login_countdown;
+static lv_obj_t *login_retry;
+
+static netease_track_t list_tracks[NETEASE_MAX_TRACKS];
+static int list_count;
+
+typedef enum {
+	JOB_SEARCH = 0,
+	JOB_PLAY,
+	JOB_LOGIN_BEGIN,
+	JOB_LOGIN_POLL,
+} job_kind_t;
+
+typedef struct {
+	job_kind_t kind;
+	unsigned serial;
+	char query[256];
+	long long id;
+	netease_track_t track;
+	char key[NETEASE_LOGIN_KEY_MAX];
+} job_t;
+
+typedef struct {
+	job_kind_t kind;
+	unsigned serial;
+	char error[192];
+	netease_track_t tracks[NETEASE_MAX_TRACKS];
+	int count;
+	char key[NETEASE_LOGIN_KEY_MAX];
+	netease_login_state_t login_state;
+	char path[640];
+} result_t;
+
+// --- the worker -------------------------------------------------------------
+
+static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t job_ready = PTHREAD_COND_INITIALIZER;
+static job_t pending;
+static bool have_pending;
+static bool worker_started;
+static unsigned job_serial;
+
+static unsigned submit_job(const job_t *job) {
+	pthread_mutex_lock(&job_lock);
+	pending = *job;
+	pending.serial = ++job_serial;
+	unsigned serial = pending.serial;
+	have_pending = true;
+	pthread_cond_signal(&job_ready);
+	pthread_mutex_unlock(&job_lock);
+	return serial;
+}
+
+static void result_cb(void *user);
+
+static void *worker_main(void *arg) {
+	(void)arg;
+	thread_be_background("netease");
+	for (;;) {
+		pthread_mutex_lock(&job_lock);
+		while (!have_pending) {
+			pthread_cond_wait(&job_ready, &job_lock);
+		}
+		job_t job = pending;
+		have_pending = false;
+		pthread_mutex_unlock(&job_lock);
+
+		result_t *res = calloc(1, sizeof(*res));
+		if (!res) {
+			continue;
+		}
+		res->kind = job.kind;
+		res->serial = job.serial;
+
+		switch (job.kind) {
+		case JOB_SEARCH:
+			res->count = netease_search(job.query, res->tracks, NETEASE_MAX_TRACKS);
+			if (res->count < 0) {
+				res->count = 0;
+				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
+			}
+			break;
+		case JOB_PLAY: {
+			char url[NETEASE_URL_MAX] = "";
+			char type[16] = "";
+			if (!netease_song_url(job.id, url, sizeof(url), type, sizeof(type))) {
+				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
+				break;
+			}
+			char cover[NETEASE_URL_MAX] = "";
+			netease_song_cover(job.id, cover, sizeof(cover));
+			char *lyric = malloc(65536);
+			if (lyric) {
+				lyric[0] = '\0';
+				netease_song_lyric(job.id, lyric, 65536);
+			}
+			if (!neteasecache_download(job.id, url, type, &job.track, lyric, cover, res->path, sizeof(res->path))) {
+				snprintf(res->error, sizeof(res->error), "%s", neteasecache_last_error());
+			}
+			free(lyric);
+			break;
+		}
+		case JOB_LOGIN_BEGIN:
+			if (!netease_login_begin(res->key, sizeof(res->key))) {
+				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
+			}
+			break;
+		case JOB_LOGIN_POLL:
+			res->login_state = netease_login_poll(job.key);
+			if (res->login_state == NETEASE_LOGIN_ERROR) {
+				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
+			}
+			break;
+		}
+
+		if (!gui_post(result_cb, res)) {
+			free(res);
+		}
+	}
+	return NULL;
+}
+
+static void start_worker(void) {
+	if (worker_started) {
+		return;
+	}
+	worker_started = true;
+	pthread_t thread;
+	if (pthread_create(&thread, NULL, worker_main, NULL) == 0) {
+		pthread_detach(thread);
+	}
+}
+
+// --- login state ------------------------------------------------------------
+
+static lv_timer_t *login_timer;
+static int login_elapsed;
+static bool login_active;
+static bool login_polling;
+static char login_key[NETEASE_LOGIN_KEY_MAX];
+
+static void login_tick_cb(lv_timer_t *timer);
+
+static void login_stop(void) {
+	login_active = false;
+	login_polling = false;
+	if (login_timer) {
+		lv_timer_delete(login_timer);
+		login_timer = NULL;
+	}
+}
+
+static void login_show_expired(const char *message) {
+	login_stop();
+	lv_label_set_text(login_message, message && message[0] ? message : "二维码已过期，请重新获取");
+	lv_label_set_text(login_countdown, "");
+	lv_obj_set_hidden(login_qr, true);
+	lv_obj_set_hidden(login_retry, false);
+}
+
+// --- GUI callbacks ----------------------------------------------------------
+
+static void update_account_label(void) {
+	if (!account_value) {
+		return;
+	}
+	if (netease_logged_in()) {
+		const char *name = netease_display_name();
+		lv_label_set_text(account_value, name && name[0] ? name : "已登录");
+	} else {
+		lv_label_set_text(account_value, "未登录");
+	}
+}
+
+static void row_clicked_cb(lv_event_t *e);
+
+static void make_row(int index) {
+	const netease_track_t *t = &list_tracks[index];
+	lv_obj_t *row = lv_btn_create(list_container);
+	lv_obj_set_size(row, lv_pct(100), 88);
+	lv_obj_add_style(row, &theme_style_card, 0);
+	lv_obj_add_style(row, &theme_style_card_pressed, LV_STATE_PRESSED);
+	lv_obj_set_style_radius(row, 12, 0);
+	lv_obj_set_style_border_width(row, 0, 0);
+	lv_obj_set_style_shadow_width(row, 0, 0);
+	lv_obj_set_style_pad_hor(row, 16, 0);
+	lv_obj_set_style_pad_ver(row, 0, 0);
+	lv_obj_set_scrollable(row, false);
+	lv_obj_set_flex_flow(row, LV_FLEX_FLOW_COLUMN);
+	lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+	lv_obj_set_event_bubble(row, true);
+	lv_obj_add_event_cb(row, row_clicked_cb, LV_EVENT_CLICKED, (void *)(intptr_t)index);
+
+	lv_obj_t *title = lv_label_create(row);
+	lv_label_set_text(title, t->title);
+	lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
+	lv_obj_set_width(title, lv_pct(100));
+	lv_obj_set_height(title, lv_font_get_line_height(&font_ui_22));
+	lv_obj_add_style(title, &theme_style_text, 0);
+	lv_obj_set_style_text_font(title, &font_ui_22, 0);
+
+	char detail[320];
+	int minutes = t->duration / 60;
+	int seconds = t->duration % 60;
+	if (t->artist[0]) {
+		snprintf(detail, sizeof(detail), "%s \xC2\xB7 %d:%02d", t->artist, minutes, seconds);
+	} else {
+		snprintf(detail, sizeof(detail), "%d:%02d", minutes, seconds);
+	}
+	lv_obj_t *sub = lv_label_create(row);
+	lv_label_set_text(sub, detail);
+	lv_label_set_long_mode(sub, LV_LABEL_LONG_DOT);
+	lv_obj_set_width(sub, lv_pct(100));
+	lv_obj_set_height(sub, lv_font_get_line_height(&font_ui_18));
+	lv_obj_add_style(sub, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(sub, &font_ui_18, 0);
+}
+
+static void fill_list(void) {
+	lv_obj_clean(list_container);
+	for (int i = 0; i < list_count; i++) {
+		make_row(i);
+	}
+	lv_obj_set_hidden(list_empty, list_count != 0);
+}
+
+static void show_search_result(const result_t *res) {
+	list_count = res->count;
+	if (list_count > NETEASE_MAX_TRACKS) {
+		list_count = NETEASE_MAX_TRACKS;
+	}
+	for (int i = 0; i < list_count; i++) {
+		list_tracks[i] = res->tracks[i];
+	}
+	fill_list();
+	switch_screen(list_screen);
+}
+
+static bool play_pending;
+static unsigned search_serial;
+
+static void play_index(int index) {
+	if (index < 0 || index >= list_count || play_pending) {
+		return;
+	}
+	job_t job = {0};
+	job.kind = JOB_PLAY;
+	job.id = list_tracks[index].id;
+	job.track = list_tracks[index];
+	submit_job(&job);
+	play_pending = true;
+	toast_busy("正在下载歌曲…");
+}
+
+static void row_clicked_cb(lv_event_t *e) {
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	play_index((int)(intptr_t)lv_event_get_user_data(e));
+}
+
+static void show_login_qr(const char *key) {
+	snprintf(login_key, sizeof(login_key), "%s", key ? key : "");
+	char url[512];
+	snprintf(url, sizeof(url), "https://music.163.com/login?codekey=%s", login_key);
+	bool qr_ok = lv_qrcode_update(login_qr, url, (uint32_t)strlen(url)) == LV_RESULT_OK;
+	lv_obj_set_hidden(login_qr, !qr_ok);
+	lv_label_set_text(login_message, qr_ok ? "请用网易云音乐 App 扫码登录" : url);
+	lv_label_set_text(login_countdown, "等待扫码…");
+	lv_obj_set_hidden(login_retry, true);
+
+	login_elapsed = 0;
+	login_polling = false;
+	login_active = true;
+	if (!login_timer) {
+		login_timer = lv_timer_create(login_tick_cb, 1000, NULL);
+	} else {
+		lv_timer_reset(login_timer);
+		lv_timer_resume(login_timer);
+	}
+}
+
+static void login_tick_cb(lv_timer_t *timer) {
+	(void)timer;
+	if (!login_active) {
+		return;
+	}
+	login_elapsed++;
+	if (login_elapsed >= LOGIN_LIFETIME_SECS) {
+		login_show_expired("二维码已过期，请重新获取");
+		return;
+	}
+	int left = LOGIN_LIFETIME_SECS - login_elapsed;
+	lv_label_set_text_fmt(login_countdown, "等待扫码… %d:%02d", left / 60, left % 60);
+	if (login_elapsed % LOGIN_POLL_EVERY_SECS != 0 || login_polling) {
+		return;
+	}
+	job_t job = {0};
+	job.kind = JOB_LOGIN_POLL;
+	snprintf(job.key, sizeof(job.key), "%s", login_key);
+	submit_job(&job);
+	login_polling = true;
+}
+
+static void result_cb(void *user) {
+	result_t *res = user;
+	if (!res) {
+		return;
+	}
+	switch (res->kind) {
+	case JOB_SEARCH:
+		if (res->serial != search_serial) {
+			break; // a newer search has already been asked for
+		}
+		toast_busy_end();
+		if (res->error[0]) {
+			toast_error(res->error);
+			break;
+		}
+		show_search_result(res);
+		break;
+	case JOB_PLAY: {
+		play_pending = false;
+		toast_busy_end();
+		if (res->error[0]) {
+			toast_error(res->error);
+			break;
+		}
+		const char *paths[1] = {res->path};
+		device_state_play_list(paths, 1, 0);
+		player_refresh_now_playing();
+		switch_screen(player_screen);
+		break;
+	}
+	case JOB_LOGIN_BEGIN:
+		if (res->error[0]) {
+			login_show_expired(res->error);
+		} else {
+			show_login_qr(res->key);
+		}
+		break;
+	case JOB_LOGIN_POLL:
+		login_polling = false;
+		if (res->login_state == NETEASE_LOGIN_WAITING) {
+			break;
+		}
+		if (res->login_state == NETEASE_LOGIN_SCANNED) {
+			lv_label_set_text(login_message, "已扫码，请在手机上确认登录");
+			break;
+		}
+		if (res->login_state == NETEASE_LOGIN_OK) {
+			login_stop();
+			update_account_label();
+			if (lv_screen_active() == login_screen) {
+				switch_screen(netease_screen);
+			}
+			toast_success("登录成功");
+			break;
+		}
+		if (res->login_state == NETEASE_LOGIN_EXPIRED) {
+			login_show_expired("二维码已过期，请重新获取");
+			break;
+		}
+		login_show_expired(res->error[0] ? res->error : "登录失败，请重试");
+		break;
+	}
+	free(res);
+}
+
+// --- pages ------------------------------------------------------------------
+
+static void search_accept_cb(lv_event_t *e) {
+	(void)e;
+	if (!search_field) {
+		return;
+	}
+	const char *text = lv_textarea_get_text(search_field);
+	char query[256];
+	snprintf(query, sizeof(query), "%s", text ? text : "");
+	char *start = query;
+	while (*start == ' ' || *start == '\t') {
+		start++;
+	}
+	char *end = start + strlen(start);
+	while (end > start && (end[-1] == ' ' || end[-1] == '\t')) {
+		*--end = '\0';
+	}
+	if (!start[0]) {
+		return;
+	}
+	job_t job = {0};
+	job.kind = JOB_SEARCH;
+	snprintf(job.query, sizeof(job.query), "%s", start);
+	search_serial = submit_job(&job);
+	toast_busy("搜索中…");
+}
+
+static void open_search_cb(lv_event_t *e) {
+	(void)e;
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	lv_textarea_set_text(search_field, "");
+	keyboard_reset(search_keyboard);
+	lv_obj_add_state(search_field, LV_STATE_FOCUSED);
+	lv_obj_send_event(search_field, LV_EVENT_FOCUSED, NULL);
+	switch_screen(search_screen);
+}
+
+static void logout_confirmed(void *user) {
+	(void)user;
+	netease_logout();
+	update_account_label();
+	toast_plain("已退出登录");
+}
+
+static void account_row_cb(lv_event_t *e) {
+	(void)e;
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	if (netease_logged_in()) {
+		confirm_show("退出登录", "确定要退出网易云账号吗？", "退出", logout_confirmed, NULL);
+		return;
+	}
+	switch_screen(login_screen);
+	login_stop();
+	login_key[0] = '\0';
+	login_elapsed = 0;
+	lv_obj_set_hidden(login_qr, true);
+	lv_obj_set_hidden(login_retry, true);
+	lv_label_set_text(login_message, "正在获取二维码…");
+	lv_label_set_text(login_countdown, "");
+	job_t job = {0};
+	job.kind = JOB_LOGIN_BEGIN;
+	submit_job(&job);
+}
+
+static void login_retry_cb(lv_event_t *e) {
+	(void)e;
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	login_stop();
+	login_key[0] = '\0';
+	login_elapsed = 0;
+	lv_obj_set_hidden(login_qr, true);
+	lv_obj_set_hidden(login_retry, true);
+	lv_label_set_text(login_message, "正在获取二维码…");
+	lv_label_set_text(login_countdown, "");
+	job_t job = {0};
+	job.kind = JOB_LOGIN_BEGIN;
+	submit_job(&job);
+}
+
+static void login_unloaded_cb(lv_event_t *e) {
+	(void)e;
+	login_stop();
+}
+
+static lv_obj_t *login_button(lv_obj_t *parent, const char *text, lv_event_cb_t cb) {
+	lv_obj_t *btn = lv_btn_create(parent);
+	lv_obj_set_size(btn, LV_SIZE_CONTENT, 56);
+	lv_obj_set_style_pad_hor(btn, 24, 0);
+	lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
+	lv_obj_set_style_shadow_width(btn, 0, 0);
+	lv_obj_set_style_border_width(btn, 0, 0);
+	lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_t *label = lv_label_create(btn);
+	lv_label_set_text(label, text);
+	lv_obj_set_style_text_font(label, &font_ui_20, 0);
+	lv_obj_center(label);
+	return btn;
+}
+
+static void build_login_page(gui_config_t *cfg) {
+	login_screen = lv_obj_create(NULL);
+	lv_obj_add_style(login_screen, &theme_style_screen, 0);
+	settingsrow_title(login_screen, cfg, "扫码登录网易云");
+	int top = settingsrow_content_top(cfg);
+
+	lv_obj_t *box = lv_obj_create(login_screen);
+	lv_obj_set_size(box, cfg->screen_width - 2 * cfg->padding, LV_SIZE_CONTENT);
+	lv_obj_align(box, LV_ALIGN_TOP_MID, 0, top + 20);
+	lv_obj_set_style_bg_opa(box, 0, 0);
+	lv_obj_set_style_border_width(box, 0, 0);
+	lv_obj_set_style_pad_all(box, 0, 0);
+	lv_obj_set_style_pad_row(box, 18, 0);
+	lv_obj_set_scrollable(box, false);
+	lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+	lv_obj_set_flex_align(box, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+	login_message = lv_label_create(box);
+	lv_label_set_long_mode(login_message, LV_LABEL_LONG_WRAP);
+	lv_obj_set_width(login_message, lv_pct(100));
+	lv_obj_set_style_text_align(login_message, LV_TEXT_ALIGN_CENTER, 0);
+	lv_obj_add_style(login_message, &theme_style_text, 0);
+	lv_obj_set_style_text_font(login_message, &font_ui_20, 0);
+	lv_label_set_text(login_message, "正在获取二维码…");
+
+	int qr_size = cfg->screen_width - 2 * cfg->padding;
+	if (qr_size > 200) {
+		qr_size = 200;
+	}
+	login_qr = lv_qrcode_create(box);
+	lv_qrcode_set_size(login_qr, qr_size);
+	lv_qrcode_set_dark_color(login_qr, lv_color_black());
+	lv_qrcode_set_light_color(login_qr, lv_color_white());
+	lv_obj_set_style_border_color(login_qr, lv_color_white(), 0);
+	lv_obj_set_style_border_width(login_qr, 10, 0);
+	lv_obj_set_style_bg_color(login_qr, lv_color_white(), 0);
+	lv_obj_set_style_bg_opa(login_qr, LV_OPA_COVER, 0);
+	lv_obj_set_hidden(login_qr, true);
+
+	login_countdown = lv_label_create(box);
+	lv_obj_add_style(login_countdown, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(login_countdown, &font_ui_18, 0);
+	lv_label_set_text(login_countdown, "");
+
+	login_retry = login_button(box, "重新获取二维码", login_retry_cb);
+	lv_obj_set_hidden(login_retry, true);
+
+	lv_obj_add_event_cb(login_screen, login_unloaded_cb, LV_EVENT_SCREEN_UNLOADED, NULL);
+	switcher_attach_back_gesture(login_screen);
+}
+
+static void build_search_page(gui_config_t *cfg) {
+	search_screen = lv_obj_create(NULL);
+	lv_obj_add_style(search_screen, &theme_style_screen, 0);
+	settingsrow_title(search_screen, cfg, "搜索歌曲");
+	int top = settingsrow_content_top(cfg);
+
+	search_field = lv_textarea_create(search_screen);
+	lv_textarea_set_one_line(search_field, true);
+	lv_textarea_set_placeholder_text(search_field, "输入歌名、歌手或专辑");
+	lv_obj_set_size(search_field, cfg->screen_width - 2 * cfg->padding, 62);
+	lv_obj_set_scrollbar_mode(search_field, LV_SCROLLBAR_MODE_OFF);
+	lv_obj_align(search_field, LV_ALIGN_TOP_LEFT, cfg->padding, top);
+	lv_obj_add_style(search_field, &theme_style_card, 0);
+	lv_obj_set_style_radius(search_field, 12, 0);
+	lv_obj_set_style_border_width(search_field, 0, 0);
+	lv_obj_set_style_shadow_width(search_field, 0, 0);
+	lv_obj_set_style_pad_all(search_field, 14, 0);
+	lv_obj_set_style_text_font(search_field, &font_ui_24, 0);
+	keyboard_style_caret(search_field);
+
+	search_keyboard = keyboard_create(search_screen, cfg->screen_width, 316, search_field, NULL, "搜索",
+									  search_accept_cb, NULL);
+	switcher_attach_back_gesture(search_screen);
+}
+
+static void build_list_page(gui_config_t *cfg) {
+	list_screen = lv_obj_create(NULL);
+	lv_obj_add_style(list_screen, &theme_style_screen, 0);
+	list_container = settingsrow_page(list_screen, cfg, "搜索结果");
+
+	list_empty = lv_label_create(list_screen);
+	lv_label_set_text(list_empty, "没有找到歌曲");
+	lv_obj_set_style_text_align(list_empty, LV_TEXT_ALIGN_CENTER, 0);
+	lv_obj_add_style(list_empty, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(list_empty, &font_ui_24, 0);
+	lv_obj_align(list_empty, LV_ALIGN_TOP_MID, 0, settingsrow_content_top(cfg) + 100);
+	lv_obj_set_hidden(list_empty, true);
+
+	switcher_attach_back_gesture(list_screen);
+}
+
+void neteasepage_init(gui_config_t *cfg) {
+	netease_screen = lv_obj_create(NULL);
+	lv_obj_add_style(netease_screen, &theme_style_screen, 0);
+	lv_obj_t *home = settingsrow_page(netease_screen, cfg, "网易云音乐");
+
+	settingsrow_action(home, "搜索歌曲", open_search_cb, NULL);
+	settingsrow_add(home, "网易云账号", &account_value, account_row_cb, NULL);
+	if (account_value) {
+		lv_label_set_long_mode(account_value, LV_LABEL_LONG_DOT);
+		lv_obj_set_style_max_width(account_value, lv_pct(60), 0);
+		lv_obj_set_height(account_value, lv_font_get_line_height(&font_ui_24));
+	}
+	update_account_label();
+
+	build_list_page(cfg);
+	build_search_page(cfg);
+	build_login_page(cfg);
+	switcher_attach_back_gesture(netease_screen);
+	start_worker();
+}

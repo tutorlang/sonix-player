@@ -1,0 +1,71 @@
+#ifndef NETEASE_H
+#define NETEASE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+
+// NetEase Cloud Music (music.163.com), the Chinese service.
+//
+// The API calls are the plain first-party ones the community clients use:
+// /api/search/get/web for search, /api/song/enhance/player/url for a track's
+// address (128 kbps, the default route), /api/song/lyric for lyrics and
+// /api/song/detail for the cover. A session is a MUSIC_U cookie obtained by
+// scanning a QR code; it is kept beside device_config.ini, the same way the
+// Tidal session is, because it is far longer than a config value may be.
+//
+// Every function that talks to the network blocks. Call them from a worker
+// thread, never from the GUI thread -- same rule as http.h and tidal.h.
+
+#define NETEASE_TITLE_MAX 200
+#define NETEASE_NAME_MAX 128
+#define NETEASE_URL_MAX 1536
+#define NETEASE_MAX_TRACKS 30
+#define NETEASE_LOGIN_KEY_MAX 192
+
+typedef struct {
+	long long id; // 64-bit: song ids are above 2^31 today
+	char title[NETEASE_TITLE_MAX];
+	char artist[NETEASE_NAME_MAX];
+	char album[NETEASE_TITLE_MAX];
+	char cover[NETEASE_URL_MAX];
+	int duration; // seconds
+} netease_track_t;
+
+// Loads the saved session. Call once at startup, after config_init().
+void netease_init(void);
+
+bool netease_logged_in(void);
+const char *netease_display_name(void);
+const char *netease_last_error(void);
+void netease_logout(void);
+
+// Searches songs. Returns how many were written (0 for none), or -1 on error
+// with netease_last_error() set.
+int netease_search(const char *query, netease_track_t *out, int max);
+
+// The 128 kbps address of a song. `type` receives "mp3" or "flac". False on
+// error, with the reason in netease_last_error(): no URL, a trial-only clip,
+// or a format this player does not play.
+bool netease_song_url(long long id, char *url, size_t url_size, char *type, size_t type_size);
+
+// The cover image URL from the song's detail, empty when there is none.
+bool netease_song_cover(long long id, char *out, size_t size);
+
+// The LRC text, empty when the song has no lyrics.
+bool netease_song_lyric(long long id, char *out, size_t size);
+
+// QR sign-in. `key` identifies one QR code; show
+// https://music.163.com/login?codekey=<key> as a QR code and poll with it.
+bool netease_login_begin(char *key, size_t key_size);
+
+typedef enum {
+	NETEASE_LOGIN_WAITING = 0, // 801: not scanned yet
+	NETEASE_LOGIN_SCANNED,	   // 802: scanned, waiting for confirmation on the phone
+	NETEASE_LOGIN_OK,		   // 803: signed in, session saved
+	NETEASE_LOGIN_EXPIRED,	   // 800: QR code expired
+	NETEASE_LOGIN_ERROR,	   // request failed or the service said no
+} netease_login_state_t;
+
+netease_login_state_t netease_login_poll(const char *key);
+
+#endif /* NETEASE_H */
