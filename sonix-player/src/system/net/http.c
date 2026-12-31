@@ -729,7 +729,9 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	int lead_len = 0;
 	int status = read_headers(&conn, headers, sizeof(headers), lead, sizeof(lead), &lead_len);
 	*status_out = status;
-	capture_set_cookie(headers);
+	if (status > 0) {
+		capture_set_cookie(headers);
+	}
 
 	if (status >= 300 && status < 400) {
 		location[0] = '\0';
