@@ -1194,8 +1194,8 @@ static void paint_alt_tint(void) {
 // leaves the player dressed as the wrong thing.
 //
 // Everything that is not a file on the card is somebody else's audio passing
-// through: the radio has no length, NetEase, a podcast and a phone pushing
-// over DLNA all play out of a cache folder that is emptied behind them, and
+// through: the radio has no length, a podcast and a phone pushing over DLNA
+// play out of a cache folder that is emptied behind them, and
 // AirPlay does not go through the decoder at all -- during an AirPlay session
 // `current_file` still names whatever local track was loaded last, so it has to
 // be asked separately rather than inferred from the path.
@@ -1216,7 +1216,7 @@ static bool playing_local_file(const device_state_t *state) {
 		return false;
 	}
 	const char *f = state->current_file;
-	return !neteasecache_owns(f) && !podcastcache_is_episode(f) && !dlna_owns_path(f) && !dlna_owns_playback();
+	return !podcastcache_is_episode(f) && !dlna_owns_path(f) && !dlna_owns_playback();
 }
 
 // Puts the progress slider over the waveform, or back where it belongs.
