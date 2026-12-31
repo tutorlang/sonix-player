@@ -18,6 +18,10 @@ static char music_u[768];
 static char csrf[128];
 static char user_id[32];
 static char display_name[128];
+// Other cookies the login flow hands out (NMTID and friends). The QR key and
+// the poll must look like the same client, so these are carried from the
+// unikey request to every poll and API call, as a browser's cookie jar would.
+static char cookie_jar[1400];
 static __thread char last_error[192];
 
 static void clear_error(void) { last_error[0] = '\0'; }
@@ -111,6 +115,7 @@ void netease_logout(void) {
 	csrf[0] = '\0';
 	user_id[0] = '\0';
 	display_name[0] = '\0';
+	cookie_jar[0] = '\0';
 	char path[600];
 	session_path(path, sizeof(path));
 	if (path[0]) {
@@ -156,9 +161,104 @@ static bool cookie_value(const char *jar, const char *name, char *out, size_t si
 	return false;
 }
 
+// True when a "name=value; name=value" string already carries `name`.
+static bool pairs_has(const char *pairs, const char *name) {
+	if (!pairs || !name) {
+		return false;
+	}
+	size_t name_len = strlen(name);
+	const char *p = pairs;
+	while (p && *p) {
+		while (*p == ' ' || *p == ';' || *p == '\t') {
+			p++;
+		}
+		const char *end = strchr(p, ';');
+		size_t len = end ? (size_t)(end - p) : strlen(p);
+		const char *eq = memchr(p, '=', len);
+		if (eq && (size_t)(eq - p) == name_len && strncasecmp(p, name, name_len) == 0) {
+			return true;
+		}
+		if (!end) {
+			break;
+		}
+		p = end + 1;
+	}
+	return false;
+}
+
+static void cookie_jar_add_pair(const char *name, const char *value) {
+	if (!name || !name[0] || !value || !value[0] || pairs_has(cookie_jar, name)) {
+		return;
+	}
+	char item[640];
+	int n = snprintf(item, sizeof(item), "%s=%s", name, value);
+	if (n <= 0 || (size_t)n >= sizeof(item)) {
+		return;
+	}
+	size_t used = strlen(cookie_jar);
+	if (used + (used ? 2 : 0) + strlen(item) + 1 >= sizeof(cookie_jar)) {
+		return;
+	}
+	if (used) {
+		memcpy(cookie_jar + used, "; ", 2);
+		used += 2;
+	}
+	memcpy(cookie_jar + used, item, strlen(item) + 1);
+}
+
+// Merges a "name=value; name=value" string into the jar, keeping the first
+// value of each name (the login cookies are never replaced by a later empty
+// one).
+static void cookie_jar_add_pairs(const char *pairs) {
+	if (!pairs || !*pairs) {
+		return;
+	}
+	const char *p = pairs;
+	while (p && *p) {
+		while (*p == ' ' || *p == ';' || *p == '\t' || *p == '\r' || *p == '\n') {
+			p++;
+		}
+		const char *end = strchr(p, ';');
+		size_t len = end ? (size_t)(end - p) : strlen(p);
+		while (len && (p[len - 1] == ' ' || p[len - 1] == '\t' || p[len - 1] == '\r' || p[len - 1] == '\n')) {
+			len--;
+		}
+		const char *eq = memchr(p, '=', len);
+		if (eq && eq > p) {
+			char name[64];
+			size_t name_len = (size_t)(eq - p);
+			if (name_len < sizeof(name)) {
+				memcpy(name, p, name_len);
+				name[name_len] = '\0';
+				char value[640];
+				size_t value_len = len - name_len - 1;
+				if (value_len < sizeof(value)) {
+					memcpy(value, eq + 1, value_len);
+					value[value_len] = '\0';
+					cookie_jar_add_pair(name, value);
+				}
+			}
+		}
+		if (!end) {
+			break;
+		}
+		p = end + 1;
+	}
+}
+
 static void build_headers(char *out, size_t size) {
-	if (music_u[0]) {
-		snprintf(out, size, "Cookie: MUSIC_U=%s; __csrf=%s\r\nReferer: https://music.163.com/\r\n", music_u, csrf);
+	char all[1800];
+	snprintf(all, sizeof(all), "%s", cookie_jar);
+	if (music_u[0] && !pairs_has(all, "MUSIC_U")) {
+		size_t used = strlen(all);
+		snprintf(all + used, sizeof(all) - used, "%sMUSIC_U=%s", used ? "; " : "", music_u);
+	}
+	if (csrf[0] && !pairs_has(all, "__csrf")) {
+		size_t used = strlen(all);
+		snprintf(all + used, sizeof(all) - used, "%s__csrf=%s", used ? "; " : "", csrf);
+	}
+	if (all[0]) {
+		snprintf(out, size, "Cookie: %s\r\nReferer: https://music.163.com/\r\n", all);
 	} else {
 		snprintf(out, size, "Referer: https://music.163.com/\r\n");
 	}
@@ -189,6 +289,7 @@ static bool api_get(const char *path, char **body, json_doc_t *doc, int *status_
 	if (status_out) {
 		*status_out = status;
 	}
+	cookie_jar_add_pairs(http_last_set_cookie());
 	if (!json_parse(*body, doc)) {
 		free(*body);
 		*body = NULL;
@@ -476,7 +577,7 @@ bool netease_login_begin(char *key, size_t key_size) {
 	return true;
 }
 
-static bool refresh_profile(void) {
+bool netease_refresh_profile(void) {
 	char *body = NULL;
 	json_doc_t doc;
 	int status = 0;
@@ -527,6 +628,8 @@ netease_login_state_t netease_login_poll(const char *key) {
 
 	int root = json_root(&doc);
 	long code = json_obj_long(&doc, root, "code", 0);
+	fprintf(stderr, "netease: QR poll -> code %ld (captured cookies: %s)\n", code,
+			http_last_set_cookie()[0] ? "yes" : "no");
 	if (code == 800) {
 		api_done(body, &doc);
 		return NETEASE_LOGIN_EXPIRED;
@@ -545,29 +648,39 @@ netease_login_state_t netease_login_poll(const char *key) {
 		return NETEASE_LOGIN_ERROR;
 	}
 
+	fprintf(stderr, "netease: QR poll 803, cookies: MUSIC_U=%s __csrf=%s NMTID=%s\n",
+			pairs_has(cookie_jar, "MUSIC_U") || pairs_has(jar, "MUSIC_U") ? "yes" : "no",
+			pairs_has(cookie_jar, "__csrf") || pairs_has(jar, "__csrf") ? "yes" : "no",
+			pairs_has(cookie_jar, "NMTID") ? "yes" : "no");
+
 	char found_music[sizeof(music_u)] = "";
 	char found_csrf[sizeof(csrf)] = "";
-	if (!cookie_value(jar, "MUSIC_U", found_music, sizeof(found_music))) {
+	if (!cookie_value(cookie_jar, "MUSIC_U", found_music, sizeof(found_music))) {
+		cookie_value(jar, "MUSIC_U", found_music, sizeof(found_music));
+	}
+	if (!cookie_value(cookie_jar, "__csrf", found_csrf, sizeof(found_csrf))) {
+		cookie_value(jar, "__csrf", found_csrf, sizeof(found_csrf));
+	}
+	if (!found_music[0]) {
 		char json_cookie[1536] = "";
 		if (json_obj_str(&doc, root, "cookie", json_cookie, sizeof(json_cookie))) {
 			cookie_value(json_cookie, "MUSIC_U", found_music, sizeof(found_music));
 			cookie_value(json_cookie, "__csrf", found_csrf, sizeof(found_csrf));
 		}
-	} else {
-		cookie_value(jar, "__csrf", found_csrf, sizeof(found_csrf));
 	}
 	if (!found_music[0]) {
+		fprintf(stderr, "netease: QR poll 803 but no MUSIC_U in Set-Cookie or body\n");
 		set_error("登录成功但没有收到会话，请重试");
 		api_done(body, &doc);
 		return NETEASE_LOGIN_ERROR;
 	}
 	snprintf(music_u, sizeof(music_u), "%s", found_music);
 	snprintf(csrf, sizeof(csrf), "%s", found_csrf);
+	cookie_jar_add_pair("MUSIC_U", music_u);
+	cookie_jar_add_pair("__csrf", csrf);
 	save_session();
 	api_done(body, &doc);
-
-	// Nickname is cosmetic: a failed profile request must not undo the login.
-	refresh_profile();
 	clear_error();
+	printf("netease: signed in\n");
 	return NETEASE_LOGIN_OK;
 }

@@ -59,6 +59,7 @@ typedef enum {
 	JOB_PLAY,
 	JOB_LOGIN_BEGIN,
 	JOB_LOGIN_POLL,
+	JOB_PROFILE,
 } job_kind_t;
 
 typedef struct {
@@ -160,6 +161,9 @@ static void *worker_main(void *arg) {
 			if (res->login_state == NETEASE_LOGIN_ERROR) {
 				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
 			}
+			break;
+		case JOB_PROFILE:
+			res->count = netease_refresh_profile() ? 1 : 0;
 			break;
 		}
 
@@ -405,6 +409,9 @@ static void result_cb(void *user) {
 				switch_screen(netease_screen);
 			}
 			toast_success("登录成功");
+			job_t job = {0};
+			job.kind = JOB_PROFILE;
+			submit_job(&job);
 			break;
 		}
 		if (res->login_state == NETEASE_LOGIN_EXPIRED) {
@@ -412,6 +419,11 @@ static void result_cb(void *user) {
 			break;
 		}
 		login_show_expired(res->error[0] ? res->error : "登录失败，请重试");
+		break;
+	case JOB_PROFILE:
+		if (res->count > 0) {
+			update_account_label();
+		}
 		break;
 	}
 	free(res);

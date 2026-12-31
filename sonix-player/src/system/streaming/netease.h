@@ -68,4 +68,8 @@ typedef enum {
 
 netease_login_state_t netease_login_poll(const char *key);
 
+// Refreshes the nickname and user id from the signed-in account. Cosmetic:
+// failure leaves the session untouched.
+bool netease_refresh_profile(void);
+
 #endif /* NETEASE_H */
