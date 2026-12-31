@@ -3,9 +3,12 @@
 
 #include <stdbool.h>
 
-// Lyrics from LRCLIB (lrclib.net), the free database of timed lyrics: a search
-// by the tags of a track, and the one picked saved as an .lrc file beside it,
-// which is where lyrics_load() looks first.
+// Lyrics from NetEase Cloud Music (music.163.com): a search by the tags of a
+// track, then each hit's /api/song/lyric text, and the one picked saved as an
+// .lrc file beside it, which is where lyrics_load() looks first.
+//
+// The type and function names keep their old "lrclib" spelling so the lyrics
+// picker that uses them stays unchanged; the source is NetEase.
 //
 // Both block on the network or the card: call them on a thread of their own,
 // never on the interface thread.
@@ -14,7 +17,7 @@ typedef enum {
 	LRCLIB_OK,			 // at least one record with words
 	LRCLIB_NOT_FOUND,	 // nothing for these tags
 	LRCLIB_INSTRUMENTAL, // only records that say the track has no words
-	LRCLIB_NO_TAGS,		 // no title or no artist to search with
+	LRCLIB_NO_TAGS,		 // no title to search with
 	LRCLIB_NETWORK,		 // no answer, or not one that could be read
 } lrclib_result_t;
 
@@ -27,9 +30,10 @@ typedef struct {
 	char *text;	  // the timed lyrics when there are some, the plain ones otherwise
 } lrclib_record_t;
 
-// Searches by title and artist, then by the two as free text when that finds
-// nothing. On LRCLIB_OK *records holds *count records, the likeliest first:
-// within two seconds of `duration_secs` (0 when unknown), timed, from `album`.
+// Searches NetEase Cloud Music by title and artist (title alone when the file
+// has no artist tag) and fetches the lyrics of the first few hits. On
+// LRCLIB_OK *records holds *count records, the likeliest first: within two
+// seconds of `duration_secs` (0 when unknown), timed, from `album`.
 // Free them with lrclib_free().
 lrclib_result_t lrclib_search(const char *title, const char *artist, const char *album, int duration_secs, lrclib_record_t **records, int *count);
 

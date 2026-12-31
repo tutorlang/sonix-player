@@ -6,7 +6,7 @@
 
 #include "lvgl/lvgl.h"
 
-// The lyrics LRCLIB found for a track, to pick one from: a list of the records,
+// The lyrics NetEase Cloud Music found for a track, to pick one from: a list of the records,
 // likeliest first, each with its title, artist, album, length and whether it is
 // timed. Tapping one shows its words in full, with Apply to save them beside
 // the track; back from there returns to the list, and back from the list to the

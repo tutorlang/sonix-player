@@ -1323,7 +1323,7 @@ static int studio_cover_size;
 // edges the way a scrolling title does at its ends.
 //
 // The swipe is there on every file, words or not. On one without, it asks
-// whether to look for them on LRCLIB (lrclib.h); what is found is listed to
+// whether to look for them on NetEase Cloud Music (lrclib.h); what is found is listed to
 // pick from (lyricsearch.h), the one picked is saved beside the file, and the
 // page comes in with it.
 // ---------------------------------------------------------------------------
@@ -1738,7 +1738,7 @@ static void lyrics_star_to_head(bool up) {
 }
 
 // The button at the top right while the words are all the way in: it looks them
-// up on LRCLIB again, to pick others in their place. Beside the star or the
+// up on NetEase Cloud Music again, to pick others in their place. Beside the star or the
 // ellipsis where an arrangement keeps one up there, in the corner otherwise.
 #define LYRICS_FIND_BTN 56
 static lv_obj_t *lyrics_find_btn;
@@ -1983,7 +1983,7 @@ static void lyrics_settle(void) {
 }
 
 // ---------------------------------------------------------------------------
-// Words from LRCLIB, for a file with none
+// Words from NetEase Cloud Music, for a file with none
 // ---------------------------------------------------------------------------
 
 typedef struct {
@@ -2143,7 +2143,7 @@ static bool lyrics_offer_wifi(void) {
 	return true;
 }
 
-// The file playing looked up on LRCLIB, on a thread of its own; what is found
+// The file playing looked up on NetEase Cloud Music, on a thread of its own; what is found
 // is listed to pick from.
 static void lyrics_search_start(void) {
 	if (!lyrics_fetching && lyrics_offer_wifi()) {
@@ -2175,7 +2175,7 @@ static void lyrics_search_run(void) {
 	}
 	snprintf(job->path, sizeof(job->path), "%s", state.current_file);
 	snprintf(job->title, sizeof(job->title), "%s", state.metadata.title);
-	// The track's own performer is who LRCLIB files it under; the album's
+	// The track's own performer is who NetEase files it under; the album's
 	// artist only when the track names none.
 	snprintf(job->artist, sizeof(job->artist), "%s", state.metadata.artist[0] ? state.metadata.artist : state.metadata.album_artist);
 	snprintf(job->album, sizeof(job->album), "%s", state.metadata.album);
@@ -2188,7 +2188,7 @@ static void lyrics_search_run(void) {
 	}
 	pthread_detach(thread);
 	lyrics_fetching = true;
-	// A tap puts the spinner away while LRCLIB is asked again after a failure;
+	// A tap puts the spinner away while NetEase is asked again after a failure;
 	// the list still opens when the answer comes.
 	toast_busy_dismissable("lyrics_downloading");
 }
