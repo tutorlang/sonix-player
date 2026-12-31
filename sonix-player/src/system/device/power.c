@@ -24,6 +24,7 @@
 #include "src/system/playback/device_state.h"
 #include "src/system/remote/dlna.h"
 #include "src/system/remote/sonixlink.h"
+#include "src/system/streaming/bit24.h"
 #include "src/system/streaming/neteasecache.h"
 #include "src/system/streaming/podcastcache.h"
 #include "src/system/streaming/podcastdl.h"
@@ -640,6 +641,7 @@ static bool wifi_in_use(void) {
 		   dlna_get_enabled() || sonixlink_get_enabled() ||
 		   wifitransfer_get_enabled() ||
 		   neteasecache_downloading_id() > 0 || neteasecache_network_wanted() ||
+		   bit24_downloading() ||
 		   podcastcache_downloading_id() > 0 || podcastcache_network_wanted() || podcastdl_busy() ||
 		   lastfm_network_wanted() || listenbrainz_network_wanted() || ota_busy();
 }
@@ -697,7 +699,7 @@ static bool player_is_busy(bool playing, uint32_t input_idle) {
 		   library_scan_running() ||			   // a scan, which is also writing to the card
 		   audiobookdb_scan_running() || wifitransfer_running() || dlna_running() || airplay_running() ||
 		   sonixlink_is_connected() || // a phone driving the player, not a switch left on
-		   neteasecache_downloading_id() > 0 ||
+		   neteasecache_downloading_id() > 0 || bit24_downloading() ||
 		   podcastcache_downloading_id() > 0 || ota_busy(); // a firmware update being fetched
 }
 
