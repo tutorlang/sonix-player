@@ -41,6 +41,12 @@ static const char *const *face_files = FACE_FILES;
 
 static char font_dir[512];
 static lv_font_t *faces[FACE_COUNT];
+// MiSans, the interface face, carries the full CJK set. Bookerly does not, so
+// a Chinese (or a Japanese) book would otherwise draw every hanzi as a box.
+// The CJK faces are chained behind the book faces as LVGL fallbacks, at the
+// same pixel size, and live exactly as long as those faces do.
+static lv_font_t *cjk_regular;
+static lv_font_t *cjk_bold;
 // Which faces have already been looked for and not found, so a book full of
 // italics does not try to open a missing file on every paragraph. It must be
 // cleared whenever the faces are -- hence a file static rather than a static
@@ -48,6 +54,36 @@ static lv_font_t *faces[FACE_COUNT];
 static bool tried[FACE_COUNT];
 static int current_size = 20;
 static bool have_regular;
+
+static lv_font_t *open_cjk(bool bold) {
+	lv_font_t **slot = bold ? &cjk_bold : &cjk_regular;
+	if (*slot) {
+		return *slot;
+	}
+	const char *names[] = {
+		bold ? "bold.otf" : "default.otf",
+		bold ? "default.otf" : "bold.otf",
+		NULL,
+	};
+	const char *dirs[] = {
+		SONIX_RESOURCE_DIR "/fonts",
+		"/usr/resource/sonix/fonts",
+		"assets/fonts",
+		NULL,
+	};
+	char path[640];
+	for (int d = 0; dirs[d] && !*slot; d++) {
+		for (int n = 0; names[n] && !*slot; n++) {
+			snprintf(path, sizeof(path), "%s/%s", dirs[d], names[n]);
+			if (access(path, R_OK) != 0) {
+				continue;
+			}
+			*slot = lv_freetype_font_create(path, LV_FREETYPE_FONT_RENDER_MODE_BITMAP, (uint32_t)current_size,
+											LV_FREETYPE_FONT_STYLE_NORMAL);
+		}
+	}
+	return *slot;
+}
 
 static lv_font_t *open_face(face_t which, int size) {
 	if (!face_files[which]) {
@@ -73,6 +109,12 @@ static lv_font_t *open_face(face_t which, int size) {
 		font->line_height = size * 3 / 2;
 		font->base_line = size * 37 / 100;
 	}
+	if (font) {
+		lv_font_t *cjk = open_cjk(which == FACE_BOLD || which == FACE_BOLD_ITALIC);
+		if (cjk) {
+			font->fallback = cjk;
+		}
+	}
 	return font;
 }
 
@@ -83,6 +125,14 @@ static void close_faces(void) {
 			faces[i] = NULL;
 		}
 		tried[i] = false;
+	}
+	if (cjk_regular) {
+		lv_freetype_font_delete(cjk_regular);
+		cjk_regular = NULL;
+	}
+	if (cjk_bold) {
+		lv_freetype_font_delete(cjk_bold);
+		cjk_bold = NULL;
 	}
 	have_regular = false;
 }
