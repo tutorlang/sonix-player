@@ -181,11 +181,6 @@ typedef struct {
 // fails, or the status is not 200.
 bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs);
 
-// Overrides the User-Agent of http_stream_open() on this thread; NULL or an
-// empty string restores HTTP_USER_AGENT. For hosts that hand out different
-// files -- or refuse at all -- to clients that do not look like a browser.
-void http_stream_set_user_agent(const char *user_agent);
-
 // Reads up to `len` bytes of *audio* into buf: any ICY metadata blocks in the
 // way are consumed and parsed out, never handed to the caller. Returns the
 // number of bytes read, 0 at end of stream, -1 on error.

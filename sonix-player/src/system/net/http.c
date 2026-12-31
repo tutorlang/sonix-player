@@ -33,7 +33,6 @@
 // putting on the screen, not a log line.
 
 static __thread char last_error[192];
-static __thread char stream_user_agent[160];
 
 // URL of the last hop of this thread's last successful request; see
 // http_last_final_url() in http.h.
@@ -940,11 +939,11 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 	int n = snprintf(request, sizeof(request),
 					 "GET %s HTTP/1.0\r\n" // 1.0: no chunking, no keep-alive to argue about
 					 "Host: %s\r\n"
-					 "User-Agent: %s\r\n"
+					 "User-Agent: " HTTP_USER_AGENT "\r\n"
 					 "Icy-MetaData: 1\r\n"
 					 "Accept: */*\r\n"
 					 "\r\n",
-					 u.path, host_header, stream_user_agent[0] ? stream_user_agent : HTTP_USER_AGENT);
+					 u.path, host_header);
 	// As above: snprintf returns what it would have written, not what it did.
 	if (n <= 0 || (size_t)n >= sizeof(request) || !conn_write_all(&conn, request, (size_t)n)) {
 		conn_close(&conn);
@@ -993,14 +992,6 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 	st->meta_countdown = st->icy_metaint;
 
 	return true;
-}
-
-void http_stream_set_user_agent(const char *user_agent) {
-	if (!user_agent || !user_agent[0]) {
-		stream_user_agent[0] = '\0';
-		return;
-	}
-	snprintf(stream_user_agent, sizeof(stream_user_agent), "%s", user_agent);
 }
 
 bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs) {
