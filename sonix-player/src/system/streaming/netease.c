@@ -738,12 +738,15 @@ int netease_chart_songs(long long id, netease_track_t *out, int max) {
 	if (max > NETEASE_MAX_TRACKS) {
 		max = NETEASE_MAX_TRACKS;
 	}
-	char path[256];
-	snprintf(path, sizeof(path), "/api/v6/playlist/detail?id=%lld&limit=%d", id, max);
+
+	// playlist detail carries the full trackIds list but only the first ten
+	// song objects. The rest are fetched by id in one song/detail call.
+	char detail_path[128];
+	snprintf(detail_path, sizeof(detail_path), "/api/v6/playlist/detail?id=%lld", id);
 	char *body = NULL;
 	json_doc_t doc;
 	int status = 0;
-	if (!api_get(path, &body, &doc, &status)) {
+	if (!api_get(detail_path, &body, &doc, &status)) {
 		return -1;
 	}
 	int root = json_root(&doc);
@@ -754,12 +757,69 @@ int netease_chart_songs(long long id, netease_track_t *out, int max) {
 		return -1;
 	}
 	int playlist = json_get(&doc, root, "playlist");
-	int tracks = playlist >= 0 ? json_get(&doc, playlist, "tracks") : -1;
+	if (playlist < 0) {
+		set_error("榜单不存在");
+		api_done(body, &doc);
+		return -1;
+	}
+
+	int track_ids = json_get(&doc, playlist, "trackIds");
+	int ids_count = json_len(&doc, track_ids);
+	int written = 0;
+	if (ids_count > 0) {
+		char path[1600];
+		int used = snprintf(path, sizeof(path), "/api/song/detail?ids=%%5B");
+		for (int i = 0; i < ids_count && written < max && used > 0 && (size_t)used < sizeof(path); i++) {
+			long long song_id = json_obj_llong(&doc, json_at(&doc, track_ids, i), "id", 0);
+			if (song_id <= 0) {
+				continue;
+			}
+			int n = snprintf(path + used, sizeof(path) - (size_t)used, "%s%lld", written ? "," : "", song_id);
+			if (n <= 0 || (size_t)(used + n) >= sizeof(path)) {
+				break;
+			}
+			used += n;
+			written++;
+		}
+		if (written == 0 || (size_t)used + 3 >= sizeof(path)) {
+			api_done(body, &doc);
+			return 0;
+		}
+		memcpy(path + used, "%5D", 4);
+		api_done(body, &doc);
+
+		body = NULL;
+		if (!api_get(path, &body, &doc, &status)) {
+			return -1;
+		}
+		root = json_root(&doc);
+		code = json_obj_long(&doc, root, "code", 200);
+		if (code != 200) {
+			note_api_message(&doc, root, code);
+			api_done(body, &doc);
+			return -1;
+		}
+		int songs = json_get(&doc, root, "songs");
+		int count = json_len(&doc, songs);
+		if (count > max) {
+			count = max;
+		}
+		written = 0;
+		for (int i = 0; i < count; i++) {
+			if (parse_song_obj(&doc, json_at(&doc, songs, i), &out[written])) {
+				written++;
+			}
+		}
+		api_done(body, &doc);
+		return written;
+	}
+
+	// Older responses still carry the songs inline.
+	int tracks = json_get(&doc, playlist, "tracks");
 	int count = json_len(&doc, tracks);
 	if (count > max) {
 		count = max;
 	}
-	int written = 0;
 	for (int i = 0; i < count; i++) {
 		if (parse_song_obj(&doc, json_at(&doc, tracks, i), &out[written])) {
 			written++;
