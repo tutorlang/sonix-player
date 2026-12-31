@@ -192,6 +192,15 @@ static void *worker_main(void *arg) {
 				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
 				break;
 			}
+			// Start the audio transfer before asking for the lyrics and the
+			// cover: those are two more round trips, and the song should not
+			// wait for them to begin arriving. They are written beside the
+			// file before the result reaches the GUI, so the player still
+			// finds everything on its first look.
+			if (!neteasecache_start(job.id, url, type, &job.track, NULL, NULL, res->path, sizeof(res->path))) {
+				snprintf(res->error, sizeof(res->error), "%s", neteasecache_last_error());
+				break;
+			}
 			char cover[NETEASE_URL_MAX] = "";
 			netease_song_cover(job.id, cover, sizeof(cover));
 			char *lyric = malloc(65536);
@@ -199,9 +208,7 @@ static void *worker_main(void *arg) {
 				lyric[0] = '\0';
 				netease_song_lyric(job.id, lyric, 65536);
 			}
-			if (!neteasecache_start(job.id, url, type, &job.track, lyric, cover, res->path, sizeof(res->path))) {
-				snprintf(res->error, sizeof(res->error), "%s", neteasecache_last_error());
-			}
+			neteasecache_write_sidecars(res->path, &job.track, lyric, cover);
 			free(lyric);
 			break;
 		}

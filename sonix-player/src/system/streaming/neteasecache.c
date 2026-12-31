@@ -308,6 +308,15 @@ static void write_cover_image(const char *path, const char *cover_url) {
 	free(body);
 }
 
+void neteasecache_write_sidecars(const char *path, const netease_track_t *track, const char *lyric,
+								 const char *cover_url) {
+	if (!path || !path[0]) {
+		return;
+	}
+	write_tags_lyric(path, track, lyric);
+	write_cover_image(path, cover_url);
+}
+
 typedef struct {
 	long long id;
 	char url[NETEASE_URL_MAX];

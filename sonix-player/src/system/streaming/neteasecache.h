@@ -39,6 +39,12 @@ bool neteasecache_find(long long id, char *out, size_t size);
 bool neteasecache_start(long long id, const char *url, const char *type, const netease_track_t *track,
 						const char *lyric, const char *cover_url, char *out, size_t size);
 
+// Writes (or completes) the sidecars of a track whose download was started
+// without them: tags, lyrics and cover. Safe to call again once the worker
+// has fetched them after the audio transfer was already on its way.
+void neteasecache_write_sidecars(const char *path, const netease_track_t *track, const char *lyric,
+								 const char *cover_url);
+
 const char *neteasecache_last_error(void);
 
 // Any download in flight, 0 when idle.
