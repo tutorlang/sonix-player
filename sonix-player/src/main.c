@@ -41,8 +41,6 @@
 #include "src/system/audio/eq.h"
 #include "src/system/audio/headset.h"
 #include "src/system/input/keymap.h"
-#include "src/system/streaming/qobuz.h"
-#include "src/system/streaming/tidal.h"
 #include "src/system/streaming/netease.h"
 #include "src/system/streaming/neteasecache.h"
 #include "src/system/remote/dlna.h"
@@ -50,11 +48,9 @@
 #include "src/system/gearboy/gearboy.h"
 #include "src/system/remote/sonixlink.h"
 #include "src/system/core/panel.h"
-#include "src/system/streaming/qobuzcache.h"
 #include "src/system/streaming/podcastcache.h"
 #include "src/system/streaming/podcastsubs.h"
 #include "src/system/streaming/podcaststate.h"
-#include "src/system/streaming/tidalcache.h"
 #include "src/system/streaming/streamkeys.h"
 #include "src/system/lastfm/lastfm.h"
 #include "src/system/listenbrainz/listenbrainz.h"
@@ -1534,7 +1530,7 @@ uint16_t *display_capture_frame(int *out_w, int *out_h) {
 
 	// One block, kept for the life of the process instead of allocating one
 	// per shot: nearly 700 KB contiguous, which is exactly the request malloc
-	// refuses on this device while Qobuz is downloading and a decoder is open.
+	// refuses on this device while a track is downloading and a decoder is open.
 	//
 	// The caller must not free it (see screenshot.c): the block stays here.
 	static uint16_t *copy;
@@ -1957,12 +1953,9 @@ int main(int argc, char **argv) {
 	// the update file's name, the converter's name and the serial number.
 	sysinfo_load();
 
-	// The streaming services' application keys, and Qobuz with them. Before
-	// the GUI builds its pages, because the Qobuz page is drawn one way or
-	// the other depending on whether the keys are there.
+	// The streaming services' application keys. Before the GUI builds its
+	// pages.
 	streamkeys_init();
-	qobuz_init();
-	tidal_init();
 	netease_init();
 	lastfm_init();
 	listenbrainz_init();
@@ -2175,12 +2168,10 @@ int main(int argc, char **argv) {
 	// https stations fail.
 	tls_set_card_root(gui_cfg.sd_root_path);
 	// Where downloaded stream tracks go. The real card is used -- the same
-	// root the Qobuz page and the card watcher use -- and not
-	// gui_cfg.sd_root_path, which on the simulator is a different folder: the
-	// cache and the code that cleans it must agree on one root.
+	// root the card watcher uses -- and not gui_cfg.sd_root_path, which on
+	// the simulator is a different folder: the cache and the code that cleans
+	// it must agree on one root.
 	const char *card_root = storage_sd_root();
-	qobuzcache_set_root(card_root && card_root[0] ? card_root : gui_cfg.sd_root_path);
-	tidalcache_set_root(card_root && card_root[0] ? card_root : gui_cfg.sd_root_path);
 	neteasecache_set_root(card_root && card_root[0] ? card_root : gui_cfg.sd_root_path);
 	podcastcache_set_root(card_root && card_root[0] ? card_root : gui_cfg.sd_root_path);
 	podcastsubs_set_root(card_root && card_root[0] ? card_root : gui_cfg.sd_root_path);
@@ -2199,8 +2190,6 @@ int main(int argc, char **argv) {
 	// Rows pointing into the stream caches are dropped once at boot: a cache
 	// file may be gone, and starring a streamed track goes to the account
 	// rather than to the local database.
-	library_forget_under(qobuzcache_dir());
-	library_forget_under(tidalcache_dir());
 	library_forget_under(neteasecache_dir());
 	if (!tls_available()) {
 		fprintf(stderr, "tls: unavailable; https radio stations cannot be opened\n");

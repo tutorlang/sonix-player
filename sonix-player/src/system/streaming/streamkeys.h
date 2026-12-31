@@ -6,22 +6,10 @@
 // The streaming services' application credentials, read from a file on the
 // device rather than written in here.
 //
-// Qobuz and Tidal offer no way to talk to their APIs without a pair of
-// application keys, and the ones this device has are HiBy's: they live inside
-// /usr/bin/hiby_player, Tidal's even assembled byte by byte at run time so it
-// never appears as a string. They are HiBy's keys, not this project's, and open
-// source that carries them publishes them.
-//
-// So they sit in a file on the rootfs, which whoever assembles the firmware puts
-// alongside the other resource files. It is written as an INI:
-//
-//     [qobuz]
-//     app_id = ...
-//     app_secret = ...
-//
-//     [tidal]
-//     client_id = ...
-//     client_secret = ...
+// Podcast Index and Last.fm need a pair of application keys. They are not this
+// project's own keys, so they sit in a file on the rootfs, which whoever
+// assembles the firmware puts alongside the other resource files. It is written
+// as an INI:
 //
 //     [podcast]
 //     api_key = ...
@@ -58,10 +46,6 @@
 void streamkeys_init(void);
 
 // NULL when absent. The pointers stay valid for the life of the program.
-const char *streamkeys_qobuz_app_id(void);
-const char *streamkeys_qobuz_app_secret(void);
-const char *streamkeys_tidal_client_id(void);
-const char *streamkeys_tidal_client_secret(void);
 // Podcast Index. This pair identifies this player rather than a HiBy
 // application: it is requested free on podcastindex.org, and each request is
 // signed with the SHA-1 of key + secret + time. Same rule as the other two:

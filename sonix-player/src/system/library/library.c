@@ -2617,7 +2617,7 @@ int library_forget_under(const char *prefix) {
 	pthread_mutex_unlock(&db_lock);
 
 	if (removed > 0) {
-		printf("library: removed %d favourites that pointed at the Qobuz cache\n", removed);
+		printf("library: removed %d favourites that pointed at a stream cache\n", removed);
 	}
 	return removed;
 }

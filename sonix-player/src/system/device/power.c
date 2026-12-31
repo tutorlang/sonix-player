@@ -24,11 +24,9 @@
 #include "src/system/playback/device_state.h"
 #include "src/system/remote/dlna.h"
 #include "src/system/remote/sonixlink.h"
-#include "src/system/streaming/qobuzcache.h"
 #include "src/system/streaming/neteasecache.h"
 #include "src/system/streaming/podcastcache.h"
 #include "src/system/streaming/podcastdl.h"
-#include "src/system/streaming/tidalcache.h"
 #include "src/system/device/adb.h"
 #include "src/system/library/library.h"
 #include "src/system/remote/airplay.h"
@@ -622,12 +620,12 @@ static bool streaming_playback_active(void) {
 	if (!path[0]) {
 		return false;
 	}
-	return qobuzcache_owns(path) || tidalcache_owns(path) || neteasecache_owns(path) || podcastcache_owns(path);
+	return neteasecache_owns(path) || podcastcache_owns(path);
 }
 
 // Whether the network is the point rather than an idle drain: an AirPlay
 // receiver waiting to be found, a DLNA server, a browser halfway through an
-// upload, a station streaming, a Qobuz/Tidal/podcast fetch or a Last.fm request
+// upload, a station streaming, a podcast/NetEase fetch or a Last.fm request
 // in flight.
 //
 // The *_network_wanted() halves matter as much as the downloading ones: between
@@ -640,8 +638,7 @@ static bool wifi_in_use(void) {
 	// teardown it did not expect.
 	return wifi_busy() || wifi_scan_running() || streaming_playback_active() || airplay_get_enabled() ||
 		   dlna_get_enabled() || sonixlink_get_enabled() ||
-		   wifitransfer_get_enabled() || qobuzcache_downloading_id() > 0 ||
-		   qobuzcache_network_wanted() || tidalcache_downloading_id() > 0 || tidalcache_network_wanted() ||
+		   wifitransfer_get_enabled() ||
 		   neteasecache_downloading_id() > 0 || neteasecache_network_wanted() ||
 		   podcastcache_downloading_id() > 0 || podcastcache_network_wanted() || podcastdl_busy() ||
 		   lastfm_network_wanted() || listenbrainz_network_wanted() || ota_busy();
@@ -700,7 +697,7 @@ static bool player_is_busy(bool playing, uint32_t input_idle) {
 		   library_scan_running() ||			   // a scan, which is also writing to the card
 		   audiobookdb_scan_running() || wifitransfer_running() || dlna_running() || airplay_running() ||
 		   sonixlink_is_connected() || // a phone driving the player, not a switch left on
-		   qobuzcache_downloading_id() > 0 || tidalcache_downloading_id() > 0 || neteasecache_downloading_id() > 0 ||
+		   neteasecache_downloading_id() > 0 ||
 		   podcastcache_downloading_id() > 0 || ota_busy(); // a firmware update being fetched
 }
 
@@ -1036,8 +1033,6 @@ void power_shutdown(void) {
 	// Streamed and downloaded tracks are transient and must not survive a
 	// power cycle: without this the hidden folders carry a gigabyte of files
 	// the user never put there and will not listen to again.
-	qobuzcache_clear_on_exit();
-	tidalcache_clear_on_exit();
 	neteasecache_clear_on_exit();
 	podcastcache_clear_on_exit();
 	dlna_clear_on_exit();

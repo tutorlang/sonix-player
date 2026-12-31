@@ -303,9 +303,8 @@ ICONS = [
     # The DAC page's charging toggle.
     ("zap.svg", "zap", 34),
     ("zap-off.svg", "zap_off", 34),
-    # Corner buttons: Qobuz quality and sign-out, the remap page's side swap,
-    # and Gearboy's two save states.
-    ("qobuz-quality.svg", "qobuz_quality", 34),
+    # Corner buttons: sign-out, the remap page's side swap, and Gearboy's two
+    # save states.
     ("log-out.svg", "log_out", 34),
     ("swap-remap.svg", "swap_remap", 34),
     ("save-state.svg", "save_state", 34),
@@ -428,8 +427,6 @@ COLOR_ICONS = [
     ("sonixlink.png", "menu_sonixlink", SECTION_ICON_SIZE),
     ("dlna.png", "menu_dlna", SECTION_ICON_SIZE),
     # The Streaming section's own grid.
-    ("tidal.png", "menu_tidal", SECTION_ICON_SIZE),
-    ("qobuz.png", "menu_qobuz", SECTION_ICON_SIZE),
     ("radio.png", "menu_radio", SECTION_ICON_SIZE),
     ("podcast.png", "menu_podcast", SECTION_ICON_SIZE),
     ("audiobooks.png", "menu_audiobooks", MAIN_MENU_ICON_SIZE),
@@ -447,12 +444,9 @@ COLOR_ICONS = [
     ("file-explorer.png", "menu_file_explorer", SECTION_ICON_SIZE),
     ("metronome.png", "menu_metronome", SECTION_ICON_SIZE),
 
-    # The service badges in the player's top right corner, where the radio puts
-    # its LIVE mark. They sit over the cover art, so these are the outlined
-    # versions rather than the menu ones, which would vanish on a dark cover.
-    # One size for all three: they replace each other in the same place.
-    ("qobuz-badge.png", "qobuz_badge", 52),
-    ("tidal-badge.png", "tidal_badge", 52),
+    # The podcast badge in the player's top right corner, where the radio puts
+    # its LIVE mark. It sits over the cover art, so this is the outlined
+    # version rather than the menu one, which would vanish on a dark cover.
     ("podcast-badge.png", "podcast_badge", 52),
 ]
 
