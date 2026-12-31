@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RELEASE_TAG: v1.3.4-pinyin.1-netease.1
+  RELEASE_TAG: v1.3.4-pinyin.1-netease.2
   BASE_TAG: build-base-r1-stock
   BUILD_REF: feat/netease
 
@@ -229,12 +229,13 @@ jobs:
             STREAMLINE="- 流媒体：Tidal / Qobuz / Podcast Index / Last.fm 已启用（密钥取自上游 v1.3.4 固件并封存）"
           fi
           cat > body.md <<EOF
-          基于 Sonix Player v1.3.4 (\`ca8793a8\`) 加分支 \`feat/zh-ime\`（含 \`fix/zh-pinyin-sort\` 的拼音排序改动）的 HiBy R1 固件镜像。
+          基于 Sonix Player v1.3.4 (\`ca8793a8\`) 加分支 \`feat/netease\`（含中文拼音输入法改动）的 HiBy R1 固件镜像。
 
           - 新增中文（拼音）键盘布局：全拼输入，候选条显示常用字与词组（最多 6 字词组），支持「中/英」切换；空格/确认键自动选第一个候选
           - 保留原有中文歌曲拼音排序与 A–Z 索引
           - 精简版：打包时用 \`--strip-debug-tools\` 去掉原厂调试工具（约省 4.5 MB），rootfs 更小更稳
           - 新增网易云音乐（测试版 MVP）：搜索歌曲、扫码登录、128 kbps 试听/播放（Tidal/Qobuz 暂时保留，下一步移除）
+          - 修复扫码确认登录后无反应：登录会话 cookie 跟随二维码流程，确认后立即完成登录
           ${STREAMLINE}
           - 固件：\`r1.upt\`，仅适用于 HiBy R1，请勿刷到 R3 Pro II
           - SHA-256: \`${SHA256}\`
