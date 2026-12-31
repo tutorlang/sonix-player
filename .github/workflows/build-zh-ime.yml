@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RELEASE_TAG: v1.3.4-pinyin.1-netease.9
+  RELEASE_TAG: v1.3.4-pinyin.1-netease.10
   BASE_TAG: build-base-r1-stock
   BUILD_REF: feat/netease
 
