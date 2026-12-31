@@ -33,6 +33,7 @@
 // putting on the screen, not a log line.
 
 static __thread char last_error[192];
+static __thread char stream_user_agent[160];
 
 // URL of the last hop of this thread's last successful request; see
 // http_last_final_url() in http.h.
@@ -993,8 +994,6 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 
 	return true;
 }
-
-static __thread char stream_user_agent[160];
 
 void http_stream_set_user_agent(const char *user_agent) {
 	if (!user_agent || !user_agent[0]) {

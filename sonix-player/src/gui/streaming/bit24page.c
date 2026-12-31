@@ -482,6 +482,7 @@ static lv_obj_t *make_login_field(lv_obj_t *parent, gui_config_t *cfg, int x, in
 	lv_obj_set_style_text_font(field, &font_ui_22, 0);
 	keyboard_style_caret(field);
 	lv_obj_add_event_cb(field, login_field_clicked_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(field, login_field_clicked_cb, LV_EVENT_FOCUSED, NULL);
 	return field;
 }
 
