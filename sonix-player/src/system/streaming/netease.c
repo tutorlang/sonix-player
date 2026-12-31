@@ -507,6 +507,45 @@ static void join_artists(const json_doc_t *doc, int array, char *out, size_t siz
 	}
 }
 
+// Reads one song object into `t`. The search, recommendation and chart
+// endpoints name the same things slightly differently (artists/ar,
+// album/al, duration/dt), so both spellings are accepted.
+static bool parse_song_obj(const json_doc_t *doc, int song, netease_track_t *t) {
+	if (song < 0 || !t) {
+		return false;
+	}
+	long long id = json_obj_llong(doc, song, "id", 0);
+	char title[NETEASE_TITLE_MAX] = "";
+	if (id <= 0 || !json_obj_str(doc, song, "name", title, sizeof(title)) || !title[0]) {
+		return false;
+	}
+	memset(t, 0, sizeof(*t));
+	t->id = id;
+	snprintf(t->title, sizeof(t->title), "%s", title);
+
+	int artists = json_get(doc, song, "artists");
+	if (artists < 0) {
+		artists = json_get(doc, song, "ar");
+	}
+	join_artists(doc, artists, t->artist, sizeof(t->artist));
+
+	int album = json_get(doc, song, "album");
+	if (album < 0) {
+		album = json_get(doc, song, "al");
+	}
+	if (album >= 0) {
+		json_obj_str(doc, album, "name", t->album, sizeof(t->album));
+		json_obj_str(doc, album, "picUrl", t->cover, sizeof(t->cover));
+	}
+
+	long duration = json_obj_long(doc, song, "duration", 0);
+	if (duration <= 0) {
+		duration = json_obj_long(doc, song, "dt", 0);
+	}
+	t->duration = (int)((duration + 500) / 1000);
+	return true;
+}
+
 int netease_search(const char *query, netease_track_t *out, int max) {
 	clear_error();
 	if (!query || !query[0] || !out || max <= 0) {
@@ -546,40 +585,186 @@ int netease_search(const char *query, netease_track_t *out, int max) {
 	}
 	int written = 0;
 	for (int i = 0; i < count; i++) {
-		int song = json_at(&doc, songs, i);
-		long long id = json_obj_llong(&doc, song, "id", 0);
-		char title[NETEASE_TITLE_MAX] = "";
-		if (id <= 0 || !json_obj_str(&doc, song, "name", title, sizeof(title)) || !title[0]) {
-			continue;
+		if (parse_song_obj(&doc, json_at(&doc, songs, i), &out[written])) {
+			written++;
 		}
-		netease_track_t *t = &out[written];
-		memset(t, 0, sizeof(*t));
-		t->id = id;
-		snprintf(t->title, sizeof(t->title), "%s", title);
-
-		int artists = json_get(&doc, song, "artists");
-		if (artists < 0) {
-			artists = json_get(&doc, song, "ar");
-		}
-		join_artists(&doc, artists, t->artist, sizeof(t->artist));
-
-		int album = json_get(&doc, song, "album");
-		if (album < 0) {
-			album = json_get(&doc, song, "al");
-		}
-		if (album >= 0) {
-			json_obj_str(&doc, album, "name", t->album, sizeof(t->album));
-			json_obj_str(&doc, album, "picUrl", t->cover, sizeof(t->cover));
-		}
-
-		long duration = json_obj_long(&doc, song, "duration", 0);
-		if (duration <= 0) {
-			duration = json_obj_long(&doc, song, "dt", 0);
-		}
-		t->duration = (int)((duration + 500) / 1000);
-		written++;
 	}
 
+	api_done(body, &doc);
+	return written;
+}
+
+int netease_recommend(netease_track_t *out, int max) {
+	clear_error();
+	if (!out || max <= 0) {
+		set_error("推荐参数无效");
+		return -1;
+	}
+	if (max > NETEASE_MAX_TRACKS) {
+		max = NETEASE_MAX_TRACKS;
+	}
+
+	// Signed in: the account's own daily list.
+	if (netease_logged_in()) {
+		char path[256];
+		snprintf(path, sizeof(path), "/api/v1/discovery/recommend/songs?timestamp=%lld",
+				 (long long)time(NULL) * 1000LL);
+		char *body = NULL;
+		json_doc_t doc;
+		int status = 0;
+		if (api_get(path, &body, &doc, &status)) {
+			int root = json_root(&doc);
+			long code = json_obj_long(&doc, root, "code", 200);
+			int songs = -1;
+			if (code == 200) {
+				songs = json_get(&doc, root, "recommend");
+				if (json_len(&doc, songs) == 0) {
+					int data = json_get(&doc, root, "data");
+					if (data >= 0) {
+						songs = json_get(&doc, data, "dailySongs");
+					}
+				}
+			}
+			int count = json_len(&doc, songs);
+			if (count > max) {
+				count = max;
+			}
+			int written = 0;
+			for (int i = 0; i < count; i++) {
+				if (parse_song_obj(&doc, json_at(&doc, songs, i), &out[written])) {
+					written++;
+				}
+			}
+			api_done(body, &doc);
+			if (written > 0) {
+				return written;
+			}
+		}
+	}
+
+	// Not signed in (or the account list came back empty): the public
+	// "recommended new songs" picks. The result still carries a nested `song`
+	// object with the same fields.
+	clear_error();
+	char path[160];
+	snprintf(path, sizeof(path), "/api/personalized/newsong?limit=%d", max);
+	char *body = NULL;
+	json_doc_t doc;
+	int status = 0;
+	if (!api_get(path, &body, &doc, &status)) {
+		return -1;
+	}
+	int root = json_root(&doc);
+	long code = json_obj_long(&doc, root, "code", 200);
+	if (code != 200) {
+		note_api_message(&doc, root, code);
+		api_done(body, &doc);
+		return -1;
+	}
+	int result = json_get(&doc, root, "result");
+	int count = json_len(&doc, result);
+	if (count > max) {
+		count = max;
+	}
+	int written = 0;
+	for (int i = 0; i < count; i++) {
+		int item = json_at(&doc, result, i);
+		int song = json_get(&doc, item, "song");
+		if (song < 0) {
+			song = item;
+		}
+		if (!parse_song_obj(&doc, song, &out[written])) {
+			continue;
+		}
+		if (!out[written].cover[0]) {
+			json_obj_str(&doc, item, "picUrl", out[written].cover, sizeof(out[written].cover));
+		}
+		written++;
+	}
+	api_done(body, &doc);
+	return written;
+}
+
+int netease_charts(netease_chart_t *out, int max) {
+	clear_error();
+	if (!out || max <= 0) {
+		set_error("榜单参数无效");
+		return -1;
+	}
+	if (max > NETEASE_MAX_CHARTS) {
+		max = NETEASE_MAX_CHARTS;
+	}
+	char *body = NULL;
+	json_doc_t doc;
+	int status = 0;
+	if (!api_get("/api/toplist/detail", &body, &doc, &status)) {
+		return -1;
+	}
+	int root = json_root(&doc);
+	long code = json_obj_long(&doc, root, "code", 200);
+	if (code != 200) {
+		note_api_message(&doc, root, code);
+		api_done(body, &doc);
+		return -1;
+	}
+	int list = json_get(&doc, root, "list");
+	int count = json_len(&doc, list);
+	int written = 0;
+	for (int i = 0; i < count && written < max; i++) {
+		int item = json_at(&doc, list, i);
+		long long id = json_obj_llong(&doc, item, "id", 0);
+		char name[96] = "";
+		if (id <= 0 || !json_obj_str(&doc, item, "name", name, sizeof(name)) || !name[0]) {
+			continue;
+		}
+		netease_chart_t *c = &out[written];
+		memset(c, 0, sizeof(*c));
+		c->id = id;
+		snprintf(c->name, sizeof(c->name), "%s", name);
+		json_obj_str(&doc, item, "updateFrequency", c->update, sizeof(c->update));
+		c->track_count = (int)json_obj_long(&doc, item, "trackCount", 0);
+		written++;
+	}
+	api_done(body, &doc);
+	return written;
+}
+
+int netease_chart_songs(long long id, netease_track_t *out, int max) {
+	clear_error();
+	if (id <= 0 || !out || max <= 0) {
+		set_error("榜单参数无效");
+		return -1;
+	}
+	if (max > NETEASE_MAX_TRACKS) {
+		max = NETEASE_MAX_TRACKS;
+	}
+	char path[256];
+	snprintf(path, sizeof(path), "/api/v6/playlist/detail?id=%lld&limit=%d", id, max);
+	char *body = NULL;
+	json_doc_t doc;
+	int status = 0;
+	if (!api_get(path, &body, &doc, &status)) {
+		return -1;
+	}
+	int root = json_root(&doc);
+	long code = json_obj_long(&doc, root, "code", 200);
+	if (code != 200) {
+		note_api_message(&doc, root, code);
+		api_done(body, &doc);
+		return -1;
+	}
+	int playlist = json_get(&doc, root, "playlist");
+	int tracks = playlist >= 0 ? json_get(&doc, playlist, "tracks") : -1;
+	int count = json_len(&doc, tracks);
+	if (count > max) {
+		count = max;
+	}
+	int written = 0;
+	for (int i = 0; i < count; i++) {
+		if (parse_song_obj(&doc, json_at(&doc, tracks, i), &out[written])) {
+			written++;
+		}
+	}
 	api_done(body, &doc);
 	return written;
 }

@@ -22,8 +22,9 @@
 
 // NetEase, front end.
 //
-// One worker thread handles every network operation: search, resolving and
-// downloading a song, and the two halves of QR sign-in. Results come back to
+// One worker thread handles every network operation: search, daily
+// recommendations, charts, resolving and downloading a song, and the two
+// halves of QR sign-in. Results come back to
 // the GUI thread through gui_post() with a heap-allocated result, so a late
 // answer cannot overwrite one that has not been read yet.
 //
@@ -46,6 +47,10 @@ static keyboard_t *search_keyboard;
 static lv_obj_t *list_screen;
 static lv_obj_t *list_container;
 static lv_obj_t *list_empty;
+static lv_obj_t *list_title;
+static lv_obj_t *charts_screen;
+static lv_obj_t *charts_container;
+static lv_obj_t *charts_empty;
 static lv_obj_t *login_screen;
 static lv_obj_t *login_qr;
 static lv_obj_t *login_message;
@@ -54,9 +59,14 @@ static lv_obj_t *login_retry;
 
 static netease_track_t list_tracks[NETEASE_MAX_TRACKS];
 static int list_count;
+static netease_chart_t chart_list[NETEASE_MAX_CHARTS];
+static int chart_count;
 
 typedef enum {
 	JOB_SEARCH = 0,
+	JOB_RECOMMEND,
+	JOB_CHARTS,
+	JOB_CHART_SONGS,
 	JOB_PLAY,
 	JOB_LOGIN_BEGIN,
 	JOB_LOGIN_POLL,
@@ -68,6 +78,8 @@ typedef struct {
 	unsigned serial;
 	char query[256];
 	long long id;
+	long long chart_id;
+	char chart_name[96];
 	netease_track_t track;
 	char key[NETEASE_LOGIN_KEY_MAX];
 } job_t;
@@ -77,7 +89,10 @@ typedef struct {
 	unsigned serial;
 	char error[192];
 	netease_track_t tracks[NETEASE_MAX_TRACKS];
+	netease_chart_t charts[NETEASE_MAX_CHARTS];
 	int count;
+	int chart_count;
+	char title[96];
 	char key[NETEASE_LOGIN_KEY_MAX];
 	netease_login_state_t login_state;
 	char path[640];
@@ -127,6 +142,28 @@ static void *worker_main(void *arg) {
 		switch (job.kind) {
 		case JOB_SEARCH:
 			res->count = netease_search(job.query, res->tracks, NETEASE_MAX_TRACKS);
+			if (res->count < 0) {
+				res->count = 0;
+				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
+			}
+			break;
+		case JOB_RECOMMEND:
+			res->count = netease_recommend(res->tracks, NETEASE_MAX_TRACKS);
+			if (res->count < 0) {
+				res->count = 0;
+				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
+			}
+			break;
+		case JOB_CHARTS:
+			res->chart_count = netease_charts(res->charts, NETEASE_MAX_CHARTS);
+			if (res->chart_count < 0) {
+				res->chart_count = 0;
+				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
+			}
+			break;
+		case JOB_CHART_SONGS:
+			res->count = netease_chart_songs(job.chart_id, res->tracks, NETEASE_MAX_TRACKS);
+			snprintf(res->title, sizeof(res->title), "%s", job.chart_name);
 			if (res->count < 0) {
 				res->count = 0;
 				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
@@ -285,7 +322,7 @@ static void fill_list(void) {
 	lv_obj_set_hidden(list_empty, list_count != 0);
 }
 
-static void show_search_result(const result_t *res) {
+static void show_track_result(const result_t *res, const char *title, const char *empty_text) {
 	list_count = res->count;
 	if (list_count > NETEASE_MAX_TRACKS) {
 		list_count = NETEASE_MAX_TRACKS;
@@ -293,12 +330,87 @@ static void show_search_result(const result_t *res) {
 	for (int i = 0; i < list_count; i++) {
 		list_tracks[i] = res->tracks[i];
 	}
+	if (list_title) {
+		lv_label_set_text(list_title, title);
+	}
+	lv_label_set_text(list_empty, empty_text);
 	fill_list();
 	switch_screen(list_screen);
 }
 
 static bool play_pending;
-static unsigned search_serial;
+static unsigned list_serial;
+static unsigned charts_serial;
+
+static void chart_row_clicked_cb(lv_event_t *e);
+
+static void make_chart_row(int index) {
+	const netease_chart_t *c = &chart_list[index];
+	lv_obj_t *row = lv_btn_create(charts_container);
+	lv_obj_set_size(row, lv_pct(100), 88);
+	lv_obj_add_style(row, &theme_style_card, 0);
+	lv_obj_add_style(row, &theme_style_card_pressed, LV_STATE_PRESSED);
+	lv_obj_set_style_radius(row, 12, 0);
+	lv_obj_set_style_border_width(row, 0, 0);
+	lv_obj_set_style_shadow_width(row, 0, 0);
+	lv_obj_set_style_pad_hor(row, 16, 0);
+	lv_obj_set_style_pad_ver(row, 0, 0);
+	lv_obj_set_scrollable(row, false);
+	lv_obj_set_flex_flow(row, LV_FLEX_FLOW_COLUMN);
+	lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+	lv_obj_set_event_bubble(row, true);
+	lv_obj_add_event_cb(row, chart_row_clicked_cb, LV_EVENT_CLICKED, (void *)(intptr_t)index);
+
+	lv_obj_t *title = lv_label_create(row);
+	lv_label_set_text(title, c->name);
+	lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
+	lv_obj_set_width(title, lv_pct(100));
+	lv_obj_set_height(title, lv_font_get_line_height(&font_ui_22));
+	lv_obj_add_style(title, &theme_style_text, 0);
+	lv_obj_set_style_text_font(title, &font_ui_22, 0);
+
+	if (c->update[0] || c->track_count > 0) {
+		char detail[160];
+		if (c->update[0] && c->track_count > 0) {
+			snprintf(detail, sizeof(detail), "%s · %d 首", c->update, c->track_count);
+		} else if (c->track_count > 0) {
+			snprintf(detail, sizeof(detail), "%d 首", c->track_count);
+		} else {
+			snprintf(detail, sizeof(detail), "%s", c->update);
+		}
+		lv_obj_t *sub = lv_label_create(row);
+		lv_label_set_text(sub, detail);
+		lv_label_set_long_mode(sub, LV_LABEL_LONG_DOT);
+		lv_obj_set_width(sub, lv_pct(100));
+		lv_obj_set_height(sub, lv_font_get_line_height(&font_ui_18));
+		lv_obj_add_style(sub, &theme_style_text_dim, 0);
+		lv_obj_set_style_text_font(sub, &font_ui_18, 0);
+	}
+}
+
+static void fill_chart_list(void) {
+	lv_obj_clean(charts_container);
+	for (int i = 0; i < chart_count; i++) {
+		make_chart_row(i);
+	}
+	lv_obj_set_hidden(charts_empty, chart_count != 0);
+}
+
+static void chart_row_clicked_cb(lv_event_t *e) {
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	int index = (int)(intptr_t)lv_event_get_user_data(e);
+	if (index < 0 || index >= chart_count) {
+		return;
+	}
+	job_t job = {0};
+	job.kind = JOB_CHART_SONGS;
+	job.chart_id = chart_list[index].id;
+	snprintf(job.chart_name, sizeof(job.chart_name), "%s", chart_list[index].name);
+	list_serial = submit_job(&job);
+	toast_busy("正在加载榜单…");
+}
 
 static void play_index(int index) {
 	if (index < 0 || index >= list_count || play_pending) {
@@ -372,15 +484,56 @@ static void result_cb(void *user) {
 	}
 	switch (res->kind) {
 	case JOB_SEARCH:
-		if (res->serial != search_serial) {
-			break; // a newer search has already been asked for
+		if (res->serial != list_serial) {
+			break; // a newer list request has already been asked for
 		}
 		toast_busy_end();
 		if (res->error[0]) {
 			toast_error(res->error);
 			break;
 		}
-		show_search_result(res);
+		show_track_result(res, "搜索结果", "没有找到歌曲");
+		break;
+	case JOB_RECOMMEND:
+		if (res->serial != list_serial) {
+			break;
+		}
+		toast_busy_end();
+		if (res->error[0]) {
+			toast_error(res->error);
+			break;
+		}
+		show_track_result(res, "每日推荐", "暂无推荐歌曲");
+		break;
+	case JOB_CHARTS:
+		if (res->serial != charts_serial) {
+			break;
+		}
+		toast_busy_end();
+		if (res->error[0]) {
+			toast_error(res->error);
+			break;
+		}
+		chart_count = res->chart_count;
+		if (chart_count > NETEASE_MAX_CHARTS) {
+			chart_count = NETEASE_MAX_CHARTS;
+		}
+		for (int i = 0; i < chart_count; i++) {
+			chart_list[i] = res->charts[i];
+		}
+		fill_chart_list();
+		switch_screen(charts_screen);
+		break;
+	case JOB_CHART_SONGS:
+		if (res->serial != list_serial) {
+			break;
+		}
+		toast_busy_end();
+		if (res->error[0]) {
+			toast_error(res->error);
+			break;
+		}
+		show_track_result(res, res->title, "榜单里没有歌曲");
 		break;
 	case JOB_PLAY: {
 		play_pending = false;
@@ -462,8 +615,30 @@ static void search_accept_cb(lv_event_t *e) {
 	job_t job = {0};
 	job.kind = JOB_SEARCH;
 	snprintf(job.query, sizeof(job.query), "%s", start);
-	search_serial = submit_job(&job);
+	list_serial = submit_job(&job);
 	toast_busy("搜索中…");
+}
+
+static void open_daily_cb(lv_event_t *e) {
+	(void)e;
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	job_t job = {0};
+	job.kind = JOB_RECOMMEND;
+	list_serial = submit_job(&job);
+	toast_busy("正在加载每日推荐…");
+}
+
+static void open_charts_cb(lv_event_t *e) {
+	(void)e;
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	job_t job = {0};
+	job.kind = JOB_CHARTS;
+	charts_serial = submit_job(&job);
+	toast_busy("正在加载排行榜…");
 }
 
 static void open_search_cb(lv_event_t *e) {
@@ -625,6 +800,7 @@ static void build_list_page(gui_config_t *cfg) {
 	list_screen = lv_obj_create(NULL);
 	lv_obj_add_style(list_screen, &theme_style_screen, 0);
 	list_container = settingsrow_page(list_screen, cfg, "搜索结果");
+	list_title = settingsrow_page_title(list_screen);
 
 	list_empty = lv_label_create(list_screen);
 	lv_label_set_text(list_empty, "没有找到歌曲");
@@ -637,11 +813,29 @@ static void build_list_page(gui_config_t *cfg) {
 	switcher_attach_back_gesture(list_screen);
 }
 
+static void build_charts_page(gui_config_t *cfg) {
+	charts_screen = lv_obj_create(NULL);
+	lv_obj_add_style(charts_screen, &theme_style_screen, 0);
+	charts_container = settingsrow_page(charts_screen, cfg, "排行榜");
+
+	charts_empty = lv_label_create(charts_screen);
+	lv_label_set_text(charts_empty, "暂无榜单");
+	lv_obj_set_style_text_align(charts_empty, LV_TEXT_ALIGN_CENTER, 0);
+	lv_obj_add_style(charts_empty, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(charts_empty, &font_ui_24, 0);
+	lv_obj_align(charts_empty, LV_ALIGN_TOP_MID, 0, settingsrow_content_top(cfg) + 100);
+	lv_obj_set_hidden(charts_empty, true);
+
+	switcher_attach_back_gesture(charts_screen);
+}
+
 void neteasepage_init(gui_config_t *cfg) {
 	netease_screen = lv_obj_create(NULL);
 	lv_obj_add_style(netease_screen, &theme_style_screen, 0);
 	lv_obj_t *home = settingsrow_page(netease_screen, cfg, "网易云音乐");
 
+	settingsrow_action(home, "每日推荐", open_daily_cb, NULL);
+	settingsrow_action(home, "排行榜", open_charts_cb, NULL);
 	settingsrow_action(home, "搜索歌曲", open_search_cb, NULL);
 	settingsrow_add(home, "网易云账号", &account_value, account_row_cb, NULL);
 	if (account_value) {
@@ -652,6 +846,7 @@ void neteasepage_init(gui_config_t *cfg) {
 	update_account_label();
 
 	build_list_page(cfg);
+	build_charts_page(cfg);
 	build_search_page(cfg);
 	build_login_page(cfg);
 	switcher_attach_back_gesture(netease_screen);

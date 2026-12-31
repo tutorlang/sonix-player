@@ -20,6 +20,7 @@
 #define NETEASE_NAME_MAX 128
 #define NETEASE_URL_MAX 1536
 #define NETEASE_MAX_TRACKS 30
+#define NETEASE_MAX_CHARTS 20
 #define NETEASE_LOGIN_KEY_MAX 192
 
 typedef struct {
@@ -30,6 +31,13 @@ typedef struct {
 	char cover[NETEASE_URL_MAX];
 	int duration; // seconds
 } netease_track_t;
+
+typedef struct {
+	long long id;
+	char name[96];
+	char update[64];
+	int track_count;
+} netease_chart_t;
 
 // Loads the saved session. Call once at startup, after config_init().
 void netease_init(void);
@@ -42,6 +50,17 @@ void netease_logout(void);
 // Searches songs. Returns how many were written (0 for none), or -1 on error
 // with netease_last_error() set.
 int netease_search(const char *query, netease_track_t *out, int max);
+
+// Daily recommendations. With a signed-in session this asks for the day's
+// personal list; without one it falls back to the public new-song picks so the
+// page still has something to play. Returns how many were written, or -1.
+int netease_recommend(netease_track_t *out, int max);
+
+// The public charts (飙升榜, 热歌榜, ...). Returns how many were written, or -1.
+int netease_charts(netease_chart_t *out, int max);
+
+// The songs of one chart, by the chart's playlist id.
+int netease_chart_songs(long long id, netease_track_t *out, int max);
 
 // The 128 kbps address of a song. `type` receives "mp3" or "flac". False on
 // error, with the reason in netease_last_error(): no URL, a trial-only clip,
