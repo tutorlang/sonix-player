@@ -5,14 +5,24 @@
 #include <string.h>
 #include <strings.h>
 
+#include "src/system/core/aes128.h"
 #include "src/system/core/config.h"
 #include "src/system/core/json.h"
+#include "src/system/core/md5.h"
 #include "src/system/net/http.h"
 
 #define API_HOST "https://music.163.com"
+#define EAPI_HOST "https://interface3.music.163.com"
+#define NETEASE_DESKTOP_UA                                                                                             \
+	"Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 "                   \
+	"Chrome/91.0.4472.164 NeteaseMusicDesktop/2.10.2.200154"
 #define API_TIMEOUT_SECS 25
 #define API_BODY_LIMIT (512u * 1024u)
 #define SESSION_FILE "netease_session.ini"
+
+// The `header` member of an EAPI login payload is itself JSON, as a string.
+#define EAPI_LOGIN_HEADER                                                                                              \
+	"{\\\"os\\\":\\\"pc\\\",\\\"appver\\\":\\\"\\\",\\\"osver\\\":\\\"\\\",\\\"deviceId\\\":\\\"pyncm!\\\"}"
 
 static char music_u[768];
 static char csrf[128];
@@ -22,6 +32,9 @@ static char display_name[128];
 // the poll must look like the same client, so these are carried from the
 // unikey request to every poll and API call, as a browser's cookie jar would.
 static char cookie_jar[1400];
+// Which QR endpoint issued the current key: 1 = EAPI on interface3, 0 = the
+// old plain /api route on music.163.com. The poll must use the same one.
+static int login_use_eapi;
 static __thread char last_error[192];
 
 static void clear_error(void) { last_error[0] = '\0'; }
@@ -304,6 +317,112 @@ static void api_done(char *body, json_doc_t *doc) {
 	free(body);
 }
 
+// EAPI: parameters are a hex AES-128-ECB blob of
+//
+//   <api path>-36cd479b6b5-<JSON payload>-36cd479b6b5-<md5 of nobody<path>use<JSON>md5forencrypt>
+//
+// sent as the form field `params`. The key is the one the desktop client uses.
+static bool eapi_params(const char *api_path, const char *payload, char *out, size_t out_size) {
+	char input[1200];
+	int n = snprintf(input, sizeof(input), "nobody%suse%smd5forencrypt", api_path, payload);
+	if (n <= 0 || (size_t)n >= sizeof(input)) {
+		set_error("登录请求太长");
+		return false;
+	}
+	char digest[MD5_HEX_LEN];
+	md5_hex(input, (size_t)n, digest);
+
+	char plain[1200];
+	n = snprintf(plain, sizeof(plain), "%s-36cd479b6b5-%s-36cd479b6b5-%s", api_path, payload, digest);
+	if (n <= 0 || (size_t)n >= sizeof(plain)) {
+		set_error("登录请求太长");
+		return false;
+	}
+	unsigned char encrypted[1216];
+	static const unsigned char AES_KEY[16] = {'e', '8', '2', 'c', 'k', 'e', 'n', 'h',
+											  '8', 'd', 'i', 'c', 'h', 'e', 'n', '8'};
+	size_t enc_len = aes128_ecb_encrypt_pkcs7(AES_KEY, (const unsigned char *)plain, (size_t)n, encrypted,
+											  sizeof(encrypted));
+	if (!enc_len) {
+		set_error("登录请求加密失败");
+		return false;
+	}
+	size_t needed = 7 + enc_len * 2 + 1;
+	if (needed > out_size) {
+		set_error("登录请求太长");
+		return false;
+	}
+	memcpy(out, "params=", 7);
+	static const char HEX[] = "0123456789abcdef";
+	for (size_t i = 0; i < enc_len; i++) {
+		out[7 + i * 2] = HEX[encrypted[i] >> 4];
+		out[7 + i * 2 + 1] = HEX[encrypted[i] & 0x0f];
+	}
+	out[7 + enc_len * 2] = '\0';
+	return true;
+}
+
+static bool eapi_post(const char *api_path, const char *payload, char **body, json_doc_t *doc, int *status_out) {
+	clear_error();
+	char form[2400];
+	if (!eapi_params(api_path, payload, form, sizeof(form))) {
+		return false;
+	}
+	char url[256];
+	snprintf(url, sizeof(url), "%s/eapi%s", EAPI_HOST, api_path);
+	char headers[1700];
+	snprintf(headers, sizeof(headers),
+			 "Cookie: os=pc; appver=; osver=; deviceId=pyncm!%s%s\r\nReferer: https://music.163.com/\r\n",
+			 cookie_jar[0] ? "; " : "", cookie_jar);
+	http_req_t req = {
+		.method = "POST",
+		.body = form,
+		.content_type = "application/x-www-form-urlencoded",
+		.want_error_body = true,
+		.allow_empty_body = true,
+		.user_agent = NETEASE_DESKTOP_UA,
+		.extra_headers = headers,
+	};
+	size_t len = 0;
+	int status = 0;
+	if (!http_request(url, &req, body, &len, API_BODY_LIMIT, API_TIMEOUT_SECS, &status)) {
+		const char *why = http_last_error();
+		set_error(why && why[0] ? why : "无法连接网易云");
+		return false;
+	}
+	if (status_out) {
+		*status_out = status;
+	}
+	cookie_jar_add_pairs(http_last_set_cookie());
+	if (!json_parse(*body, doc)) {
+		free(*body);
+		*body = NULL;
+		set_error("网易云返回了无法解析的数据");
+		return false;
+	}
+	return true;
+}
+
+static void note_api_message(const json_doc_t *doc, int root, long code);
+
+static bool take_unikey(const json_doc_t *doc, char *key, size_t key_size) {
+	int root = json_root(doc);
+	long code = json_obj_long(doc, root, "code", 0);
+	char found[NETEASE_LOGIN_KEY_MAX] = "";
+	json_obj_str(doc, root, "unikey", found, sizeof(found));
+	bool valid = code == 200 && found[0] && strlen(found) > 8 && strlen(found) < key_size;
+	for (size_t i = 0; valid && found[i]; i++) {
+		char c = found[i];
+		valid = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-';
+	}
+	if (!valid) {
+		note_api_message(doc, root, code);
+		return false;
+	}
+	snprintf(key, key_size, "%s", found);
+	return true;
+}
+
 static void note_api_message(const json_doc_t *doc, int root, long code) {
 	char message[192] = "";
 	if (json_obj_str(doc, root, "message", message, sizeof(message)) && message[0]) {
@@ -552,28 +671,37 @@ bool netease_login_begin(char *key, size_t key_size) {
 		return false;
 	}
 	key[0] = '\0';
+
+	// The EAPI route is what current desktop clients use and is the one that
+	// reliably sees the phone's confirmation. The plain route stays as a
+	// fallback for networks or server changes that break EAPI.
+	char payload[512];
+	snprintf(payload, sizeof(payload), "{\"type\":1,\"header\":\"%s\"}", EAPI_LOGIN_HEADER);
 	char *body = NULL;
 	json_doc_t doc;
 	int status = 0;
-	if (!api_get("/api/login/qrcode/unikey?type=3", &body, &doc, &status)) {
-		return false;
-	}
-	int root = json_root(&doc);
-	long code = json_obj_long(&doc, root, "code", 0);
-	char found[NETEASE_LOGIN_KEY_MAX] = "";
-	json_obj_str(&doc, root, "unikey", found, sizeof(found));
-	bool valid = code == 200 && found[0] && strlen(found) > 8 && strlen(found) < key_size;
-	for (size_t i = 0; valid && found[i]; i++) {
-		char c = found[i];
-		valid = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-';
-	}
-	if (!valid) {
-		note_api_message(&doc, root, code);
+	bool ok = false;
+	if (eapi_post("/api/login/qrcode/unikey", payload, &body, &doc, &status)) {
+		ok = take_unikey(&doc, key, key_size);
 		api_done(body, &doc);
-		return false;
 	}
-	snprintf(key, key_size, "%s", found);
-	api_done(body, &doc);
+	if (ok) {
+		login_use_eapi = 1;
+	} else {
+		clear_error();
+		body = NULL;
+		status = 0;
+		if (!api_get("/api/login/qrcode/unikey?type=3", &body, &doc, &status)) {
+			return false;
+		}
+		if (!take_unikey(&doc, key, key_size)) {
+			api_done(body, &doc);
+			return false;
+		}
+		login_use_eapi = 0;
+		api_done(body, &doc);
+	}
+	fprintf(stderr, "netease: QR key created (%s): %s\n", login_use_eapi ? "eapi" : "plain", key);
 	return true;
 }
 
@@ -613,13 +741,22 @@ netease_login_state_t netease_login_poll(const char *key) {
 		set_error("二维码已失效");
 		return NETEASE_LOGIN_ERROR;
 	}
-	char path[512];
-	snprintf(path, sizeof(path), "/api/login/qrcode/client/login?type=3&key=%s", key);
 
 	char *body = NULL;
 	json_doc_t doc;
 	int status = 0;
-	if (!api_get(path, &body, &doc, &status)) {
+	bool fetched = false;
+	if (login_use_eapi) {
+		char payload[512];
+		snprintf(payload, sizeof(payload), "{\"key\":\"%s\",\"type\":1,\"header\":\"%s\"}", key,
+				 EAPI_LOGIN_HEADER);
+		fetched = eapi_post("/api/login/qrcode/client/login", payload, &body, &doc, &status);
+	} else {
+		char path[512];
+		snprintf(path, sizeof(path), "/api/login/qrcode/client/login?type=3&key=%s", key);
+		fetched = api_get(path, &body, &doc, &status);
+	}
+	if (!fetched) {
 		return NETEASE_LOGIN_ERROR;
 	}
 	// Read the captured cookies before any other request can overwrite them.
@@ -628,8 +765,9 @@ netease_login_state_t netease_login_poll(const char *key) {
 
 	int root = json_root(&doc);
 	long code = json_obj_long(&doc, root, "code", 0);
-	fprintf(stderr, "netease: QR poll -> code %ld (captured cookies: %s)\n", code,
-			http_last_set_cookie()[0] ? "yes" : "no");
+	fprintf(stderr, "netease: QR poll key=%s -> code %ld (set-cookie: %s, jar MUSIC_U=%s NMTID=%s)\n", key, code,
+			http_last_set_cookie()[0] ? "yes" : "no", pairs_has(cookie_jar, "MUSIC_U") ? "yes" : "no",
+			pairs_has(cookie_jar, "NMTID") ? "yes" : "no");
 	if (code == 800) {
 		api_done(body, &doc);
 		return NETEASE_LOGIN_EXPIRED;

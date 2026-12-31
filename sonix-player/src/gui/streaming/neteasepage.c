@@ -15,6 +15,7 @@
 #include "src/gui/shell/theme.h"
 #include "src/gui/shell/toast.h"
 #include "src/system/core/utils.h"
+#include "src/system/device/power.h"
 #include "src/system/playback/device_state.h"
 #include "src/system/streaming/netease.h"
 #include "src/system/streaming/neteasecache.h"
@@ -202,6 +203,12 @@ static void login_stop(void) {
 		lv_timer_delete(login_timer);
 		login_timer = NULL;
 	}
+	power_hold_screen_for_view(false);
+}
+
+static void login_loaded_cb(lv_event_t *e) {
+	(void)e;
+	power_hold_screen_for_view(login_active);
 }
 
 static void login_show_expired(const char *message) {
@@ -326,6 +333,7 @@ static void show_login_qr(const char *key) {
 	login_elapsed = 0;
 	login_polling = false;
 	login_active = true;
+	power_hold_screen_for_view(lv_screen_active() == login_screen);
 	if (!login_timer) {
 		login_timer = lv_timer_create(login_tick_cb, 1000, NULL);
 	} else {
@@ -582,6 +590,7 @@ static void build_login_page(gui_config_t *cfg) {
 	login_retry = login_button(box, "重新获取二维码", login_retry_cb);
 	lv_obj_set_hidden(login_retry, true);
 
+	lv_obj_add_event_cb(login_screen, login_loaded_cb, LV_EVENT_SCREEN_LOADED, NULL);
 	lv_obj_add_event_cb(login_screen, login_unloaded_cb, LV_EVENT_SCREEN_UNLOADED, NULL);
 	switcher_attach_back_gesture(login_screen);
 }

@@ -98,6 +98,10 @@ typedef struct {
 	// endpoint and its writes expect.
 	const char *content_type;
 
+	// User-Agent for this request, or NULL for HTTP_USER_AGENT. NetEase's EAPI
+	// endpoints want the desktop client's string, not this player's.
+	const char *user_agent;
+
 	// Keep the body of a 4xx instead of discarding it: that is where the API
 	// says why it refused. See http_get_ex().
 	bool want_error_body;

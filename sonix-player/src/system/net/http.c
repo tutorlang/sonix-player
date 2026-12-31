@@ -695,17 +695,18 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	}
 
 	char request[4096];
+	const char *agent = req->user_agent && req->user_agent[0] ? req->user_agent : HTTP_USER_AGENT;
 	int n = snprintf(request, sizeof(request),
 					 "%s %s HTTP/1.0\r\n"
 					 "Host: %s\r\n"
-					 "User-Agent: " HTTP_USER_AGENT "\r\n"
+					 "User-Agent: %s\r\n"
 					 "Accept: */*\r\n"
 					 "Accept-Encoding: identity\r\n"
 					 "Connection: close\r\n"
 					 "%s"
 					 "%s"
 					 "\r\n",
-					 method, u->path, host_header, body_headers, extra_headers ? extra_headers : "");
+					 method, u->path, host_header, agent, body_headers, extra_headers ? extra_headers : "");
 	// Compare the length against the buffer, not just against zero: snprintf
 	// truncates but returns what it would have written, so an over-long
 	// request would put bytes from past the end of the stack on the wire. It
