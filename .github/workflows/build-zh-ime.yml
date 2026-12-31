@@ -15,9 +15,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RELEASE_TAG: v1.3.4-pinyin.1-ime.3
+  RELEASE_TAG: v1.3.4-pinyin.1-netease.1
   BASE_TAG: build-base-r1-stock
-  BUILD_REF: feat/zh-ime
+  BUILD_REF: feat/netease
 
 jobs:
   build:
@@ -27,7 +27,7 @@ jobs:
       - name: Checkout the zh-ime branch
         uses: actions/checkout@v4
         with:
-          ref: feat/zh-ime
+          ref: ${{ env.BUILD_REF }}
 
       - name: Install build dependencies
         run: |
@@ -234,6 +234,7 @@ jobs:
           - 新增中文（拼音）键盘布局：全拼输入，候选条显示常用字与词组（最多 6 字词组），支持「中/英」切换；空格/确认键自动选第一个候选
           - 保留原有中文歌曲拼音排序与 A–Z 索引
           - 精简版：打包时用 \`--strip-debug-tools\` 去掉原厂调试工具（约省 4.5 MB），rootfs 更小更稳
+          - 新增网易云音乐（测试版 MVP）：搜索歌曲、扫码登录、128 kbps 试听/播放（Tidal/Qobuz 暂时保留，下一步移除）
           ${STREAMLINE}
           - 固件：\`r1.upt\`，仅适用于 HiBy R1，请勿刷到 R3 Pro II
           - SHA-256: \`${SHA256}\`
@@ -247,7 +248,7 @@ jobs:
           fi
           RESP=$(curl -fsSL -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases" \
-            -d "$(jq -n --arg tag "$RELEASE_TAG" --arg sha "${BUILD_REF}" --rawfile body body.md '{tag_name:$tag, target_commitish:$sha, name:($tag + " - 中文拼音输入法 + 流媒体 (R1 精简版)"), body:$body, draft:false, prerelease:true}')")
+            -d "$(jq -n --arg tag "$RELEASE_TAG" --arg sha "${BUILD_REF}" --rawfile body body.md '{tag_name:$tag, target_commitish:$sha, name:($tag + " - 中文拼音输入法 + 网易云 (R1 测试版)"), body:$body, draft:false, prerelease:true}')")
           REL_ID=$(echo "$RESP" | jq -r '.id')
           test -n "$REL_ID" -a "$REL_ID" != "null"
           curl -fsSL -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
