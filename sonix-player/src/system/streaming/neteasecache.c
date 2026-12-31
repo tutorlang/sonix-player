@@ -9,11 +9,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "src/system/core/utils.h"
+#include "src/system/decode/growfile.h"
 #include "src/system/net/http.h"
 
 #define FETCH_TIMEOUT_SECS 25
 #define FETCH_CHUNK 32768
 #define COVER_LIMIT (4u * 1024u * 1024u)
+#define ACTIVE_MAX 8
 
 static char cache_dir[512];
 static __thread char last_error[192];
@@ -23,14 +26,82 @@ static void set_error(const char *what) { snprintf(last_error, sizeof(last_error
 const char *neteasecache_last_error(void) { return last_error[0] ? last_error : ""; }
 
 static pthread_mutex_t active_lock = PTHREAD_MUTEX_INITIALIZER;
-static long long active_id;
+static long long active_ids[ACTIVE_MAX];
 static volatile bool network_wanted;
+
+static bool active_has_locked(long long id) {
+	for (int i = 0; i < ACTIVE_MAX; i++) {
+		if (active_ids[i] == id) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool active_any_locked(void) {
+	for (int i = 0; i < ACTIVE_MAX; i++) {
+		if (active_ids[i] != 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool active_add(long long id) {
+	pthread_mutex_lock(&active_lock);
+	if (active_has_locked(id)) {
+		pthread_mutex_unlock(&active_lock);
+		return false;
+	}
+	bool added = false;
+	for (int i = 0; i < ACTIVE_MAX; i++) {
+		if (active_ids[i] == 0) {
+			active_ids[i] = id;
+			added = true;
+			break;
+		}
+	}
+	if (added) {
+		network_wanted = true;
+	}
+	pthread_mutex_unlock(&active_lock);
+	return added;
+}
+
+static void active_remove(long long id) {
+	pthread_mutex_lock(&active_lock);
+	for (int i = 0; i < ACTIVE_MAX; i++) {
+		if (active_ids[i] == id) {
+			active_ids[i] = 0;
+		}
+	}
+	if (!active_any_locked()) {
+		network_wanted = false;
+	}
+	pthread_mutex_unlock(&active_lock);
+}
 
 long long neteasecache_downloading_id(void) {
 	pthread_mutex_lock(&active_lock);
-	long long id = active_id;
+	long long id = 0;
+	for (int i = 0; i < ACTIVE_MAX; i++) {
+		if (active_ids[i] != 0) {
+			id = active_ids[i];
+			break;
+		}
+	}
 	pthread_mutex_unlock(&active_lock);
 	return id;
+}
+
+bool neteasecache_is_active(long long id) {
+	if (id <= 0) {
+		return false;
+	}
+	pthread_mutex_lock(&active_lock);
+	bool active = active_has_locked(id);
+	pthread_mutex_unlock(&active_lock);
+	return active;
 }
 
 void neteasecache_set_network_wanted(bool wanted) { network_wanted = wanted; }
@@ -56,11 +127,7 @@ bool neteasecache_owns(const char *path) {
 	return strncmp(path, cache_dir, n) == 0 && (path[n] == '/' || path[n] == '\0');
 }
 
-static const char *extension_for(const char *type) {
-	return (type && strcmp(type, "flac") == 0) ? "flac" : "mp3";
-}
-
-static void cache_path(long long id, const char *ext, char *out, size_t size) {
+static void cache_path(long long id, char *out, size_t size) {
 	if (!out || size == 0) {
 		return;
 	}
@@ -68,7 +135,32 @@ static void cache_path(long long id, const char *ext, char *out, size_t size) {
 		out[0] = '\0';
 		return;
 	}
-	snprintf(out, size, "%.400s/%lld.%s", cache_dir, id, ext ? ext : "mp3");
+	snprintf(out, size, "%.400s/%lld.mp3", cache_dir, id);
+}
+
+bool neteasecache_path_for(long long id, char *out, size_t size) {
+	if (!out || size == 0 || id <= 0 || !cache_dir[0]) {
+		if (out && size) {
+			out[0] = '\0';
+		}
+		return false;
+	}
+	cache_path(id, out, size);
+	return out[0] != '\0';
+}
+
+long long neteasecache_id_from_path(const char *path) {
+	if (!path || !neteasecache_owns(path)) {
+		return 0;
+	}
+	const char *base = strrchr(path, '/');
+	base = base ? base + 1 : path;
+	char *end = NULL;
+	long long id = strtoll(base, &end, 10);
+	if (end == base || id <= 0 || (*end != '.' && *end != '\0')) {
+		return 0;
+	}
+	return id;
 }
 
 static bool ensure_dir(void) {
@@ -92,21 +184,28 @@ static bool ensure_dir(void) {
 	return true;
 }
 
+static bool has_done_marker(const char *path) {
+	char done[700];
+	snprintf(done, sizeof(done), "%.600s.done", path);
+	struct stat st;
+	return stat(done, &st) == 0;
+}
+
 bool neteasecache_find(long long id, char *out, size_t size) {
-	static const char *const EXTS[] = {"mp3", "flac"};
-	for (size_t i = 0; i < sizeof(EXTS) / sizeof(EXTS[0]); i++) {
-		char path[640];
-		cache_path(id, EXTS[i], path, sizeof(path));
-		struct stat st;
-		if (path[0] && stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
-			if (out && size) {
-				snprintf(out, size, "%s", path);
-			}
-			return true;
-		}
-	}
 	if (out && size) {
 		out[0] = '\0';
+	}
+	if (id <= 0 || !cache_dir[0]) {
+		return false;
+	}
+	char path[640];
+	cache_path(id, path, sizeof(path));
+	struct stat st;
+	if (path[0] && stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && has_done_marker(path)) {
+		if (out && size) {
+			snprintf(out, size, "%s", path);
+		}
+		return true;
 	}
 	return false;
 }
@@ -145,7 +244,7 @@ static bool write_text_atomic(const char *path, const char *text) {
 	return false;
 }
 
-static void write_sidecars(const char *path, const netease_track_t *track, const char *lyric, const char *cover_url) {
+static void write_tags_lyric(const char *path, const netease_track_t *track, const char *lyric) {
 	char stem[640];
 	stem_of(path, stem, sizeof(stem));
 
@@ -164,10 +263,14 @@ static void write_sidecars(const char *path, const netease_track_t *track, const
 		snprintf(lrc, sizeof(lrc), "%.600s.lrc", stem);
 		write_text_atomic(lrc, lyric);
 	}
+}
 
+static void write_cover_image(const char *path, const char *cover_url) {
 	if (!cover_url || !cover_url[0]) {
 		return;
 	}
+	char stem[640];
+	stem_of(path, stem, sizeof(stem));
 	char cover_path[700];
 	snprintf(cover_path, sizeof(cover_path), "%.600s.jpg", stem);
 	struct stat st;
@@ -186,7 +289,7 @@ static void write_sidecars(const char *path, const netease_track_t *track, const
 	}
 	char *body = NULL;
 	size_t len = 0;
-	if (!http_get(url, &body, &len, COVER_LIMIT, 15) || !body || len == 0) {
+	if (!http_get(url, &body, &len, COVER_LIMIT, 8) || !body || len == 0) {
 		free(body);
 		return;
 	}
@@ -205,8 +308,98 @@ static void write_sidecars(const char *path, const netease_track_t *track, const
 	free(body);
 }
 
-bool neteasecache_download(long long id, const char *url, const char *type, const netease_track_t *track,
-						   const char *lyric, const char *cover_url, char *out, size_t size) {
+typedef struct {
+	long long id;
+	char url[NETEASE_URL_MAX];
+	char path[640];
+	FILE *file;
+} download_job_t;
+
+static void *download_thread(void *arg) {
+	download_job_t *d = arg;
+	thread_be_background("netease download");
+
+	const char *err = NULL;
+	long total = 0;
+	long promised = 0;
+	bool ok = false;
+
+	http_stream_t stream;
+	if (!http_stream_open(&stream, d->url, FETCH_TIMEOUT_SECS)) {
+		const char *why = http_last_error();
+		err = (why && why[0]) ? why : "无法连接音源服务器";
+	} else {
+		promised = stream.content_length;
+		if (promised > 0) {
+			// Now the server has said how big the file is. Tell growfile so a
+			// seek knows which parts have not arrived yet.
+			growfile_announce(d->path, promised);
+		}
+		char buf[FETCH_CHUNK];
+		for (;;) {
+			int n = http_stream_read(&stream, buf, (int)sizeof(buf));
+			if (n < 0) {
+				err = "下载中断";
+				break;
+			}
+			if (n == 0) {
+				break;
+			}
+			if (fwrite(buf, 1, (size_t)n, d->file) != (size_t)n) {
+				err = errno == ENOSPC ? "存储卡已满" : "写入缓存失败";
+				break;
+			}
+			total += n;
+			if (total > NETEASECACHE_MAX_BYTES) {
+				err = "歌曲文件过大";
+				break;
+			}
+			growfile_progress(d->path, total);
+		}
+		http_stream_close(&stream);
+		if (!err && total == 0) {
+			err = "音源返回了空文件";
+		}
+		if (!err && promised > 0 && total != promised) {
+			err = "下载不完整";
+		}
+		ok = err == NULL;
+	}
+
+	bool close_ok = fclose(d->file) == 0;
+	d->file = NULL;
+	if (ok && !close_ok) {
+		err = "写入缓存失败";
+		ok = false;
+	}
+
+	// The marker goes down before growfile_finish(): from the moment the file
+	// stops growing, "complete" must already be true, or a queue reaching this
+	// track in between would think it incomplete and start it over.
+	if (ok) {
+		char done[700];
+		snprintf(done, sizeof(done), "%.600s.done", d->path);
+		if (!write_text_atomic(done, "ok\n")) {
+			err = "无法保存缓存标记";
+			ok = false;
+		}
+	}
+	if (ok) {
+		growfile_finish(d->path, true);
+		printf("neteasecache: %lld complete (%ld KB)\n", d->id, total / 1024);
+	} else {
+		growfile_finish(d->path, false);
+		remove(d->path);
+		fprintf(stderr, "neteasecache: %lld failed: %s\n", d->id, err ? err : "unknown");
+	}
+	active_remove(d->id);
+	free(d);
+	return NULL;
+}
+
+bool neteasecache_start(long long id, const char *url, const char *type, const netease_track_t *track,
+						const char *lyric, const char *cover_url, char *out, size_t size) {
+	(void)type;
 	if (out && size) {
 		out[0] = '\0';
 	}
@@ -231,110 +424,88 @@ bool neteasecache_download(long long id, const char *url, const char *type, cons
 		return false;
 	}
 
-	const char *ext = extension_for(type);
 	char final_path[640];
-	cache_path(id, ext, final_path, sizeof(final_path));
-	char part_path[680];
-	snprintf(part_path, sizeof(part_path), "%s.part", final_path);
+	if (!neteasecache_path_for(id, final_path, sizeof(final_path))) {
+		set_error("存储卡不可用");
+		return false;
+	}
 
-	pthread_mutex_lock(&active_lock);
-	active_id = id;
-	pthread_mutex_unlock(&active_lock);
-	network_wanted = true;
+	if (!active_add(id)) {
+		if (neteasecache_is_active(id)) {
+			// Already on its way: the player can read it as it stands.
+			snprintf(out, size, "%s", final_path);
+			return true;
+		}
+		set_error("同时下载的歌曲太多");
+		return false;
+	}
 
-	FILE *f = fopen(part_path, "wb");
-	if (!f) {
+	// Metadata and lyrics first, so the player shows the right title and the
+	// lyrics timeline from the first second rather than from the last.
+	write_tags_lyric(final_path, track, lyric);
+
+	FILE *file = fopen(final_path, "wb");
+	if (!file) {
 		set_error(errno == ENOSPC ? "存储卡已满" : "无法写入缓存文件");
-		goto fail;
+		active_remove(id);
+		return false;
 	}
+	setvbuf(file, NULL, _IONBF, 0);
+	// Announced before the caller can hand the path to the player: the file is
+	// there, empty, and a reader that opens it now waits for the pieces.
+	growfile_announce(final_path, 0);
 
-	http_stream_t stream;
-	if (!http_stream_open(&stream, url, FETCH_TIMEOUT_SECS)) {
-		const char *why = http_last_error();
-		set_error(why && why[0] ? why : "无法连接音源服务器");
-		fclose(f);
-		f = NULL;
-		goto fail;
+	download_job_t *job = calloc(1, sizeof(*job));
+	if (!job) {
+		fclose(file);
+		growfile_finish(final_path, false);
+		remove(final_path);
+		active_remove(id);
+		set_error("内存不足");
+		return false;
 	}
+	job->id = id;
+	snprintf(job->url, sizeof(job->url), "%s", url);
+	snprintf(job->path, sizeof(job->path), "%s", final_path);
+	job->file = file;
 
-	long total = 0;
-	long promised = stream.content_length;
-	char buf[FETCH_CHUNK];
-	for (;;) {
-		int n = http_stream_read(&stream, buf, (int)sizeof(buf));
-		if (n < 0) {
-			set_error("下载中断");
-			break;
-		}
-		if (n == 0) {
-			break;
-		}
-		if (fwrite(buf, 1, (size_t)n, f) != (size_t)n) {
-			set_error(errno == ENOSPC ? "存储卡已满" : "写入缓存失败");
-			break;
-		}
-		total += n;
-		if (total > NETEASECACHE_MAX_BYTES) {
-			set_error("歌曲文件过大");
-			break;
-		}
+	pthread_t thread;
+	if (pthread_create(&thread, NULL, download_thread, job) != 0) {
+		free(job);
+		fclose(file);
+		growfile_finish(final_path, false);
+		remove(final_path);
+		active_remove(id);
+		set_error("无法开始下载");
+		return false;
 	}
-	http_stream_close(&stream);
-	bool ok = fclose(f) == 0;
-	f = NULL;
-	if (!ok) {
-		if (!last_error[0]) {
-			set_error("写入缓存失败");
-		}
-		goto fail;
-	}
-	if (!last_error[0] && total == 0) {
-		set_error("音源返回了空文件");
-	}
-	if (!last_error[0] && promised > 0 && total != promised) {
-		set_error("下载不完整");
-	}
-	if (last_error[0]) {
-		goto fail;
-	}
-	if (rename(part_path, final_path) != 0) {
-		set_error("无法保存歌曲文件");
-		goto fail;
-	}
-	part_path[0] = '\0';
+	pthread_detach(thread);
 
-	write_sidecars(final_path, track, lyric, cover_url);
+	// The audio is already coming down in its own thread. Fetch the cover now
+	// rather than after the whole song: the player asks for it the moment the
+	// track starts, and this way it is there. The timeout is bounded, so a
+	// slow image host delays the start by seconds at worst, never the song.
+	write_cover_image(final_path, cover_url);
+
 	snprintf(out, size, "%s", final_path);
-
-	pthread_mutex_lock(&active_lock);
-	if (active_id == id) {
-		active_id = 0;
-	}
-	pthread_mutex_unlock(&active_lock);
-	network_wanted = false;
-	printf("neteasecache: %lld complete (%ld KB)\n", id, total / 1024);
 	return true;
-
-fail:
-	if (f) {
-		fclose(f);
-	}
-	if (part_path[0]) {
-		remove(part_path);
-	}
-	pthread_mutex_lock(&active_lock);
-	if (active_id == id) {
-		active_id = 0;
-	}
-	pthread_mutex_unlock(&active_lock);
-	network_wanted = false;
-	return false;
 }
 
 void neteasecache_clear_on_exit(void) {
 	if (!cache_dir[0]) {
 		return;
 	}
+	// Wake any reader still waiting on a growing file before its file goes.
+	pthread_mutex_lock(&active_lock);
+	for (int i = 0; i < ACTIVE_MAX; i++) {
+		if (active_ids[i] != 0) {
+			char path[640];
+			cache_path(active_ids[i], path, sizeof(path));
+			growfile_finish(path, false);
+		}
+	}
+	pthread_mutex_unlock(&active_lock);
+
 	DIR *d = opendir(cache_dir);
 	if (!d) {
 		return;

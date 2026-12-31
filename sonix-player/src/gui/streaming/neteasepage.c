@@ -16,7 +16,9 @@
 #include "src/gui/shell/toast.h"
 #include "src/system/core/utils.h"
 #include "src/system/device/power.h"
+#include "src/system/decode/growfile.h"
 #include "src/system/playback/device_state.h"
+#include "src/system/playback/playlist.h"
 #include "src/system/streaming/netease.h"
 #include "src/system/streaming/neteasecache.h"
 
@@ -28,11 +30,14 @@
 // the GUI thread through gui_post() with a heap-allocated result, so a late
 // answer cannot overwrite one that has not been read yet.
 //
-// Playback is deliberately simple in this first version: the whole song is
-// downloaded first (a 128 kbps MP3 is a few megabytes, a few seconds on Wi-Fi)
-// and then handed to the normal local-file player. Lyrics, cover and tags are
-// written beside it as sidecars, so the player's own lyrics and cover readers
-// work unchanged.
+// Playback starts as soon as the first bytes arrive: the download writes the
+// file in place and the normal local-file player reads it through growfile,
+// waiting for more when it catches up (the same route podcasts take). The
+// queue holds the whole list, so a track ending moves on to the next one; the
+// next track is fetched ahead while the current one plays, and a track reached
+// before its download started is prepared on demand. Lyrics, cover and tags
+// are written beside the file as sidecars, so the player's own lyrics and
+// cover readers work unchanged.
 
 #define SEARCH_LIMIT 30
 #define LOGIN_LIFETIME_SECS 300
@@ -68,6 +73,8 @@ typedef enum {
 	JOB_CHARTS,
 	JOB_CHART_SONGS,
 	JOB_PLAY,
+	JOB_ENSURE,
+	JOB_PREFETCH,
 	JOB_LOGIN_BEGIN,
 	JOB_LOGIN_POLL,
 	JOB_PROFILE,
@@ -81,6 +88,7 @@ typedef struct {
 	long long chart_id;
 	char chart_name[96];
 	netease_track_t track;
+	int queue_index;
 	char key[NETEASE_LOGIN_KEY_MAX];
 } job_t;
 
@@ -93,6 +101,7 @@ typedef struct {
 	int count;
 	int chart_count;
 	char title[96];
+	int queue_index;
 	char key[NETEASE_LOGIN_KEY_MAX];
 	netease_login_state_t login_state;
 	char path[640];
@@ -138,6 +147,7 @@ static void *worker_main(void *arg) {
 		}
 		res->kind = job.kind;
 		res->serial = job.serial;
+		res->queue_index = job.queue_index;
 
 		switch (job.kind) {
 		case JOB_SEARCH:
@@ -169,7 +179,13 @@ static void *worker_main(void *arg) {
 				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
 			}
 			break;
-		case JOB_PLAY: {
+		case JOB_PLAY:
+		case JOB_ENSURE:
+		case JOB_PREFETCH: {
+			// Already in the cache: no network at all, not even for the URL.
+			if (neteasecache_find(job.id, res->path, sizeof(res->path))) {
+				break;
+			}
 			char url[NETEASE_URL_MAX] = "";
 			char type[16] = "";
 			if (!netease_song_url(job.id, url, sizeof(url), type, sizeof(type))) {
@@ -183,7 +199,7 @@ static void *worker_main(void *arg) {
 				lyric[0] = '\0';
 				netease_song_lyric(job.id, lyric, 65536);
 			}
-			if (!neteasecache_download(job.id, url, type, &job.track, lyric, cover, res->path, sizeof(res->path))) {
+			if (!neteasecache_start(job.id, url, type, &job.track, lyric, cover, res->path, sizeof(res->path))) {
 				snprintf(res->error, sizeof(res->error), "%s", neteasecache_last_error());
 			}
 			free(lyric);
@@ -342,6 +358,18 @@ static bool play_pending;
 static unsigned list_serial;
 static unsigned charts_serial;
 
+// The list the current playback queue was built from. Kept beside the queue
+// itself so a track reached later can be looked up by its cache path and
+// downloaded on demand (see neteasepage_prepare_track).
+static netease_track_t queue_tracks[NETEASE_MAX_TRACKS];
+static int queue_count;
+static bool waiting_for_track;
+static int waiting_index;
+// Paths handed to device_state for one queue. One buffer per track, all
+// created from neteasecache_path_for(), so the same path is used for the
+// download, the queue and the player.
+static char queue_paths[NETEASE_MAX_TRACKS][640];
+
 static void chart_row_clicked_cb(lv_event_t *e);
 
 static void make_chart_row(int index) {
@@ -412,17 +440,97 @@ static void chart_row_clicked_cb(lv_event_t *e) {
 	toast_busy("正在加载榜单…");
 }
 
+// Asks the worker to fetch the track at `index` ahead of time, unless it is
+// already complete or coming down. Called for the track after the one that
+// just started, so "next" normally finds its file growing rather than waiting.
+static void prefetch_next(int index) {
+	if (index < 0 || index >= queue_count) {
+		return;
+	}
+	long long id = queue_tracks[index].id;
+	char path[640];
+	if (!neteasecache_path_for(id, path, sizeof(path))) {
+		return;
+	}
+	if (neteasecache_find(id, NULL, 0) || growfile_is_growing(path) || neteasecache_is_active(id)) {
+		return;
+	}
+	job_t job = {0};
+	job.kind = JOB_PREFETCH;
+	job.id = id;
+	job.track = queue_tracks[index];
+	job.queue_index = index;
+	submit_job(&job);
+}
+
+// Called by device_state an instant before a file is started. A NetEase track
+// is playable when it is complete, or its growing file is already being
+// written (the decoder will wait for each piece). If neither, stop and ask
+// the worker to start it; the JOB_ENSURE answer restarts the queue slot.
+static bool neteasepage_prepare_track(const char *path) {
+	if (!neteasecache_owns(path)) {
+		waiting_for_track = false;
+		return true;
+	}
+	long long id = neteasecache_id_from_path(path);
+	char canonical[640];
+	bool ours = neteasecache_path_for(id, canonical, sizeof(canonical)) && strcmp(canonical, path) == 0;
+	if (ours && (neteasecache_find(id, NULL, 0) || growfile_is_growing(path) || neteasecache_is_active(id))) {
+		waiting_for_track = false;
+		// The one that is starting is ready; line up the one after it.
+		prefetch_next(playlist_current_index() + 1);
+		return true;
+	}
+
+	int index = -1;
+	for (int i = 0; i < queue_count; i++) {
+		if (queue_tracks[i].id == id) {
+			index = i;
+			break;
+		}
+	}
+	if (index < 0) {
+		// Not in the queue we built: let the decoder try rather than spin here.
+		waiting_for_track = false;
+		return true;
+	}
+
+	fprintf(stderr, "netease: '%s' (id=%lld) not ready: stopping and requesting it\n", path, id);
+	waiting_for_track = true;
+	waiting_index = index;
+	// Stop the outgoing track first: it is still growing and is exactly what
+	// the new request is about to abandon. The stop is what keeps its end from
+	// advancing the queue onto another missing track.
+	device_state_stop();
+	job_t job = {0};
+	job.kind = JOB_ENSURE;
+	job.id = queue_tracks[index].id;
+	job.track = queue_tracks[index];
+	job.queue_index = index;
+	submit_job(&job);
+	toast_busy("正在加载歌曲…");
+	return false;
+}
+
 static void play_index(int index) {
 	if (index < 0 || index >= list_count || play_pending) {
 		return;
 	}
+	// The whole list becomes the queue, in the order it is shown: tracks end
+	// one after another instead of the queue being a single song.
+	queue_count = list_count;
+	for (int i = 0; i < queue_count; i++) {
+		queue_tracks[i] = list_tracks[i];
+	}
+	waiting_for_track = false;
 	job_t job = {0};
 	job.kind = JOB_PLAY;
 	job.id = list_tracks[index].id;
 	job.track = list_tracks[index];
+	job.queue_index = index;
 	submit_job(&job);
 	play_pending = true;
-	toast_busy("正在下载歌曲…");
+	toast_busy("正在加载歌曲…");
 }
 
 static void row_clicked_cb(lv_event_t *e) {
@@ -542,12 +650,56 @@ static void result_cb(void *user) {
 			toast_error(res->error);
 			break;
 		}
-		const char *paths[1] = {res->path};
-		device_state_play_list(paths, 1, 0);
+		if (queue_count <= 0) {
+			break;
+		}
+		const char *paths[NETEASE_MAX_TRACKS];
+		bool paths_ok = true;
+		for (int i = 0; i < queue_count; i++) {
+			queue_paths[i][0] = '\0';
+			if (!neteasecache_path_for(queue_tracks[i].id, queue_paths[i], sizeof(queue_paths[i]))) {
+				paths_ok = false;
+				break;
+			}
+			paths[i] = queue_paths[i];
+		}
+		if (!paths_ok) {
+			toast_error("存储卡不可用");
+			break;
+		}
+		int start = res->queue_index >= 0 && res->queue_index < queue_count ? res->queue_index : 0;
+		waiting_for_track = false;
+		// _ordered: the list's own order, not a shuffle, and the whole list so
+		// one track ending moves straight on to the next.
+		device_state_play_list_ordered(paths, queue_count, start);
 		player_refresh_now_playing();
 		switch_screen(player_screen);
 		break;
 	}
+	case JOB_ENSURE:
+		toast_busy_end();
+		if (res->error[0]) {
+			waiting_for_track = false;
+			toast_error(res->error);
+			break;
+		}
+		if (!waiting_for_track || res->queue_index != waiting_index) {
+			break;
+		}
+		if (playlist_current_index() != res->queue_index) {
+			waiting_for_track = false;
+			break;
+		}
+		waiting_for_track = false;
+		device_state_play_queue_index(res->queue_index);
+		player_refresh_now_playing();
+		break;
+	case JOB_PREFETCH:
+		// Best effort: if it failed, reaching the track asks again.
+		if (res->error[0]) {
+			fprintf(stderr, "netease: prefetch %d failed: %s\n", res->queue_index, res->error);
+		}
+		break;
 	case JOB_LOGIN_BEGIN:
 		if (res->error[0]) {
 			login_show_expired(res->error);
@@ -850,5 +1002,6 @@ void neteasepage_init(gui_config_t *cfg) {
 	build_search_page(cfg);
 	build_login_page(cfg);
 	switcher_attach_back_gesture(netease_screen);
+	device_state_add_prepare_cb(neteasepage_prepare_track);
 	start_worker();
 }

@@ -6,10 +6,13 @@
 
 #include "src/system/streaming/netease.h"
 
-// NetEase tracks downloaded to the card and then played like any other file.
-// The file name is the song id plus the real container (.mp3 or .flac); beside
-// it go <file>.tags (metadata), <stem>.lrc (lyrics) and <stem>.jpg (cover),
-// which the normal metadata, lyrics and cover readers already understand.
+// NetEase tracks downloaded to the card and played while they arrive.
+// The file name is the song id plus .mp3; the container inside may be MP3 or
+// FLAC (the decoder looks at the bytes, not the extension). Beside it go
+// <file>.tags (metadata), <stem>.lrc (lyrics) and <stem>.jpg (cover), which the
+// normal metadata, lyrics and cover readers already understand. A <file>.done
+// marker is written once the download finished in full: without it a file left
+// over from an interrupted download is not mistaken for a complete one.
 
 #define NETEASECACHE_DIR ".local/netease-cache"
 #define NETEASECACHE_MAX_BYTES (512L * 1024L * 1024L)
@@ -19,18 +22,28 @@ bool neteasecache_ready(void);
 const char *neteasecache_dir(void);
 bool neteasecache_owns(const char *path);
 
+// The path a song will occupy, complete or not. Always the same for a given
+// id, so a playback queue can be built before any of its tracks is downloaded.
+bool neteasecache_path_for(long long id, char *out, size_t size);
+
+// The song id encoded in a cache path (0 when it is not one of ours).
+long long neteasecache_id_from_path(const char *path);
+
 // True when the song is already downloaded in full; `out` receives its path.
 bool neteasecache_find(long long id, char *out, size_t size);
 
-// Downloads a song and writes its sidecars. Blocks until the whole file has
-// arrived, then returns its final path in `out`. Must be called from a worker
-// thread. False on error with neteasecache_last_error() set.
-bool neteasecache_download(long long id, const char *url, const char *type, const netease_track_t *track,
-						   const char *lyric, const char *cover_url, char *out, size_t size);
+// Starts downloading a song in the background (unless it is already complete
+// or already coming down) and returns its path at once: the player reads the
+// growing file through growfile. Must be called from a worker thread. False on
+// error with neteasecache_last_error() set.
+bool neteasecache_start(long long id, const char *url, const char *type, const netease_track_t *track,
+						const char *lyric, const char *cover_url, char *out, size_t size);
 
 const char *neteasecache_last_error(void);
 
+// Any download in flight, 0 when idle.
 long long neteasecache_downloading_id(void);
+bool neteasecache_is_active(long long id);
 void neteasecache_set_network_wanted(bool wanted);
 bool neteasecache_network_wanted(void);
 

@@ -23,8 +23,9 @@
 // on the other.
 
 // How many downloads can be in flight together. Two suffice (the playing one
-// and the prefetch), four leave margin.
-#define GROWFILE_MAX 4
+// and the prefetch); the rest leave room for skipped tracks whose downloads
+// keep running.
+#define GROWFILE_MAX 8
 
 // How long a piece is waited for while seeking inside the track. Far less than
 // while reading: reading goes in order and the missing piece is arriving right
