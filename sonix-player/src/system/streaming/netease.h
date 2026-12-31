@@ -58,6 +58,10 @@ bool netease_song_lyric(long long id, char *out, size_t size);
 // https://music.163.com/login?codekey=<key> as a QR code and poll with it.
 bool netease_login_begin(char *key, size_t key_size);
 
+// The URL to render as the QR code for a key from netease_login_begin(), with
+// the chain id the phone app expects.
+void netease_login_qr_url(const char *key, char *out, size_t out_size);
+
 typedef enum {
 	NETEASE_LOGIN_WAITING = 0, // 801: not scanned yet
 	NETEASE_LOGIN_SCANNED,	   // 802: scanned, waiting for confirmation on the phone

@@ -323,7 +323,8 @@ static void row_clicked_cb(lv_event_t *e) {
 static void show_login_qr(const char *key) {
 	snprintf(login_key, sizeof(login_key), "%s", key ? key : "");
 	char url[512];
-	snprintf(url, sizeof(url), "https://music.163.com/login?codekey=%s", login_key);
+	netease_login_qr_url(login_key, url, sizeof(url));
+	fprintf(stderr, "netease: QR url: %s\n", url);
 	bool qr_ok = lv_qrcode_update(login_qr, url, (uint32_t)strlen(url)) == LV_RESULT_OK;
 	lv_obj_set_hidden(login_qr, !qr_ok);
 	lv_label_set_text(login_message, qr_ok ? "请用网易云音乐 App 扫码登录" : url);

@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 
 #include "src/system/core/aes128.h"
 #include "src/system/core/config.h"
@@ -35,6 +36,10 @@ static char cookie_jar[1400];
 // Which QR endpoint issued the current key: 1 = EAPI on interface3, 0 = the
 // old plain /api route on music.163.com. The poll must use the same one.
 static int login_use_eapi;
+// New clients put a chain id in the QR URL (v1_<sDeviceId>_web_login_<ms>).
+// The phone app passes it back with the confirmation.
+static char login_chain_id[128];
+static char login_sdevice[64];
 static __thread char last_error[192];
 
 static void clear_error(void) { last_error[0] = '\0'; }
@@ -405,6 +410,44 @@ static bool eapi_post(const char *api_path, const char *payload, char **body, js
 
 static void note_api_message(const json_doc_t *doc, int root, long code);
 
+static void make_chain_id(void) {
+	if (!login_sdevice[0]) {
+		static const char HEX[] = "0123456789ABCDEF";
+		unsigned char raw[26];
+		size_t got = 0;
+		FILE *f = fopen("/dev/urandom", "rb");
+		if (f) {
+			got = fread(raw, 1, sizeof(raw), f);
+			fclose(f);
+		}
+		for (size_t i = 0; i < 26; i++) {
+			unsigned char b = i < got ? raw[i] : (unsigned char)(rand() & 0xff);
+			login_sdevice[i * 2] = HEX[b >> 4];
+			login_sdevice[i * 2 + 1] = HEX[b & 0x0f];
+		}
+		login_sdevice[52] = '\0';
+		cookie_jar_add_pair("sDeviceId", login_sdevice);
+	}
+	memset(login_chain_id, 0, sizeof(login_chain_id));
+	long long ms = (long long)time(NULL) * 1000LL;
+	snprintf(login_chain_id, sizeof(login_chain_id), "v1_%s_web_login_%lld", login_sdevice, ms);
+}
+
+void netease_login_qr_url(const char *key, char *out, size_t out_size) {
+	if (!out || out_size == 0) {
+		return;
+	}
+	out[0] = '\0';
+	if (!key || !key[0]) {
+		return;
+	}
+	if (login_chain_id[0]) {
+		snprintf(out, out_size, "https://music.163.com/login?codekey=%s&chainId=%s", key, login_chain_id);
+	} else {
+		snprintf(out, out_size, "https://music.163.com/login?codekey=%s", key);
+	}
+}
+
 static bool take_unikey(const json_doc_t *doc, char *key, size_t key_size) {
 	int root = json_root(doc);
 	long code = json_obj_long(doc, root, "code", 0);
@@ -671,12 +714,13 @@ bool netease_login_begin(char *key, size_t key_size) {
 		return false;
 	}
 	key[0] = '\0';
+	make_chain_id();
 
 	// The EAPI route is what current desktop clients use and is the one that
 	// reliably sees the phone's confirmation. The plain route stays as a
 	// fallback for networks or server changes that break EAPI.
 	char payload[512];
-	snprintf(payload, sizeof(payload), "{\"type\":1,\"header\":\"%s\"}", EAPI_LOGIN_HEADER);
+	snprintf(payload, sizeof(payload), "{\"type\":1,\"noCheckToken\":true,\"header\":\"%s\"}", EAPI_LOGIN_HEADER);
 	char *body = NULL;
 	json_doc_t doc;
 	int status = 0;
@@ -701,7 +745,11 @@ bool netease_login_begin(char *key, size_t key_size) {
 		login_use_eapi = 0;
 		api_done(body, &doc);
 	}
-	fprintf(stderr, "netease: QR key created (%s): %s\n", login_use_eapi ? "eapi" : "plain", key);
+	// chain id was generated before the key; refresh the timestamp so the URL
+	// carries the moment the code was shown
+	make_chain_id();
+	fprintf(stderr, "netease: QR key created (%s): %s chain=%s\n", login_use_eapi ? "eapi" : "plain", key,
+			login_chain_id);
 	return true;
 }
 
@@ -748,7 +796,7 @@ netease_login_state_t netease_login_poll(const char *key) {
 	bool fetched = false;
 	if (login_use_eapi) {
 		char payload[512];
-		snprintf(payload, sizeof(payload), "{\"key\":\"%s\",\"type\":1,\"header\":\"%s\"}", key,
+		snprintf(payload, sizeof(payload), "{\"key\":\"%s\",\"type\":1,\"noCheckToken\":true,\"header\":\"%s\"}", key,
 				 EAPI_LOGIN_HEADER);
 		fetched = eapi_post("/api/login/qrcode/client/login", payload, &body, &doc, &status);
 	} else {
