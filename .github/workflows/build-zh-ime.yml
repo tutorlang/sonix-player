@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RELEASE_TAG: v1.3.4-pinyin.1-netease.4
+  RELEASE_TAG: v1.3.4-pinyin.1-netease.5
   BASE_TAG: build-base-r1-stock
   BUILD_REF: feat/netease
 
@@ -114,7 +114,7 @@ jobs:
             python3 sonix-player/tools/seal_streamkeys.py seal
             echo "streaming keys: sealed from repository secret"
           else
-            echo "streaming keys: STREAMING_KEYS_INI secret is not set; building without keys (Tidal/Qobuz/Podcast Index/Last.fm stay disabled)"
+            echo "streaming keys: STREAMING_KEYS_INI secret is not set; building without keys (Podcast Index and Last.fm stay disabled)"
           fi
 
       - name: Fetch WavPack source
@@ -226,7 +226,7 @@ jobs:
           STREAMLINE=""
           if [ -f sonix-player/streaming-keys.key ]; then
             HASKEYS="yes"
-            STREAMLINE="- 流媒体：Tidal / Qobuz / Podcast Index / Last.fm 已启用（密钥取自上游 v1.3.4 固件并封存）"
+            STREAMLINE="- 流媒体：Podcast Index / Last.fm 已启用（密钥取自上游 v1.3.4 固件并封存）"
           fi
           cat > body.md <<EOF
           基于 Sonix Player v1.3.4 (\`ca8793a8\`) 加分支 \`feat/netease\`（含中文拼音输入法改动）的 HiBy R1 固件镜像。
@@ -234,8 +234,8 @@ jobs:
           - 新增中文（拼音）键盘布局：全拼输入，候选条显示常用字与词组（最多 6 字词组），支持「中/英」切换；空格/确认键自动选第一个候选
           - 保留原有中文歌曲拼音排序与 A–Z 索引
           - 精简版：打包时用 \`--strip-debug-tools\` 去掉原厂调试工具（约省 4.5 MB），rootfs 更小更稳
-          - 新增网易云音乐（测试版 MVP）：搜索歌曲、扫码登录、128 kbps 试听/播放（Tidal/Qobuz 暂时保留，下一步移除）
-          - 扫码登录二维码补上新版客户端要求的 chainId 与 sDeviceId，并记录二维码 URL
+          - 新增网易云音乐（测试版 MVP）：搜索歌曲、128 kbps 试听/播放；扫码登录暂未打通，后续处理
+          - 彻底移除 Tidal 与 Qobuz：流媒体入口、播放与缓存、收藏、歌单同步、密钥和图标均已删除；保留电台、播客与 Last.fm
           ${STREAMLINE}
           - 固件：\`r1.upt\`，仅适用于 HiBy R1，请勿刷到 R3 Pro II
           - SHA-256: \`${SHA256}\`
