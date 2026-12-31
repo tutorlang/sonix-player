@@ -19,8 +19,13 @@
 #define BIT24_API_LIMIT (256 * 1024)
 #define BIT24_DOWNLOAD_CHUNK 32768
 #define BIT24_MAX_BYTES (1024LL * 1024LL * 1024LL)
+// A browser user agent for the site itself: Cloudflare fronts 24bit.net and
+// serves a stripped page to unrecognised agents, without the item payload.
+#define BIT24_USER_AGENT "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
 
 static char sd_root[512];
+static char session_account[128];
+static char session_token[256];
 static __thread char last_error[192];
 static volatile bool downloading;
 
@@ -28,13 +33,82 @@ static void set_error(const char *what) { snprintf(last_error, sizeof(last_error
 
 const char *bit24_last_error(void) { return last_error[0] ? last_error : ""; }
 
+static void session_path(char *out, size_t size) {
+	if (!out || size == 0) {
+		return;
+	}
+	if (!sd_root[0]) {
+		out[0] = '\0';
+		return;
+	}
+	snprintf(out, size, "%s/.local/bit24.ini", sd_root);
+}
+
+static void load_session(void) {
+	session_account[0] = '\0';
+	session_token[0] = '\0';
+	char path[600];
+	session_path(path, sizeof(path));
+	if (!path[0]) {
+		return;
+	}
+	FILE *f = fopen(path, "rb");
+	if (!f) {
+		return;
+	}
+	char line[512];
+	while (fgets(line, sizeof(line), f)) {
+		char *nl = strpbrk(line, "\r\n");
+		if (nl) {
+			*nl = '\0';
+		}
+		if (strncmp(line, "account=", 8) == 0) {
+			snprintf(session_account, sizeof(session_account), "%s", line + 8);
+		} else if (strncmp(line, "token=", 6) == 0) {
+			snprintf(session_token, sizeof(session_token), "%s", line + 6);
+		}
+	}
+	fclose(f);
+}
+
+static void save_session(void) {
+	char path[600];
+	session_path(path, sizeof(path));
+	if (!path[0]) {
+		return;
+	}
+	char dir[600];
+	snprintf(dir, sizeof(dir), "%s/.local", sd_root);
+	mkdir(dir, 0777);
+	char tmp[620];
+	snprintf(tmp, sizeof(tmp), "%s.part", path);
+	FILE *f = fopen(tmp, "wb");
+	if (!f) {
+		fprintf(stderr, "bit24: cannot save session\n");
+		return;
+	}
+	fprintf(f, "account=%s\ntoken=%s\n", session_account, session_token);
+	bool ok = fflush(f) == 0;
+	if (fclose(f) != 0) {
+		ok = false;
+	}
+	if (!ok || rename(tmp, path) != 0) {
+		remove(tmp);
+		fprintf(stderr, "bit24: cannot save session\n");
+	}
+}
+
 void bit24_set_root(const char *root) {
 	if (!root || !*root) {
 		sd_root[0] = '\0';
 		return;
 	}
 	snprintf(sd_root, sizeof(sd_root), "%s", root);
+	load_session();
 }
+
+bool bit24_logged_in(void) { return session_token[0] != '\0'; }
+const char *bit24_account(void) { return session_account; }
 
 bool bit24_downloading(void) { return downloading; }
 
@@ -78,17 +152,36 @@ static bool json_string(const char *s, char *out, size_t size) {
 	return true;
 }
 
+// The browser-shaped headers the site answers: Cloudflare fronts it, and a
+// request with a foreign user agent is served a challenge or a stripped page.
+// The account cookie and Token header are what carry a signed-in session; the
+// front end sends both (the cookie by being a same-origin fetch, the header
+// explicitly), and the site checks whichever it reads first.
+static void build_headers(char *out, size_t size, const char *accept) {
+	int n = snprintf(out, size,
+					 "Referer: https://www.24bit.net/\r\nOrigin: https://www.24bit.net\r\nAccept: %s\r\n",
+					 accept ? accept : "application/json");
+	if (n < 0 || (size_t)n >= size || !session_token[0]) {
+		return;
+	}
+	size_t used = (size_t)n;
+	snprintf(out + used, size - used, "Token: %s\r\nCookie: account=%s; token=%s\r\n", session_token, session_account,
+			 session_token);
+}
+
 // POSTs a JSON body to the site's API. The site speaks JSON in and JSON out;
 // its responses are small (a search page, a quota answer).
 static bool api_post(const char *path, const char *body, char **out, size_t *out_len, int *status_out) {
 	char url[512];
 	snprintf(url, sizeof(url), "%s%s", BIT24_API, path);
-	const char *headers = "Referer: https://www.24bit.net/\r\nOrigin: https://www.24bit.net\r\nAccept: application/json\r\nToken: \r\n";
+	char headers[1024];
+	build_headers(headers, sizeof(headers), "application/json");
 	http_req_t req = {0};
 	req.method = "POST";
 	req.extra_headers = headers;
 	req.body = body;
 	req.content_type = "application/json";
+	req.user_agent = BIT24_USER_AGENT;
 	req.want_error_body = true;
 	return http_request(url, &req, out, out_len, BIT24_API_LIMIT, 25, status_out);
 }
@@ -316,8 +409,14 @@ bool bit24_detail(const bit24_song_t *song, const char *type, bit24_item_t *out)
 	char *page = NULL;
 	size_t page_len = 0;
 	int status = 0;
-	const char *headers = "Referer: https://www.24bit.net/\r\n";
-	if (!http_get_ex(url, headers, false, &page, &page_len, BIT24_PAGE_LIMIT, 25, &status) || !page) {
+	char headers[1024];
+	build_headers(headers, sizeof(headers), "text/html,application/xhtml+xml");
+	http_req_t req = {0};
+	req.method = "GET";
+	req.extra_headers = headers;
+	req.user_agent = BIT24_USER_AGENT;
+	req.want_error_body = true;
+	if (!http_request(url, &req, &page, &page_len, BIT24_PAGE_LIMIT, 25, &status) || !page) {
 		set_error(status == 404 ? "这个音质没有资源" : "无法连接 24bit 站点");
 		free(page);
 		return false;
@@ -325,11 +424,19 @@ bool bit24_detail(const bit24_song_t *song, const char *type, bit24_item_t *out)
 
 	char obj[BIT24_PAGE_LIMIT];
 	bool found = extract_item_music(page, page_len, obj, sizeof(obj));
-	free(page);
 	if (!found) {
-		set_error("这个音质暂不可用");
+		// The site puts a friendly HTML notice in place of the page when the
+		// anonymous daily visit quota is spent. Say that rather than "not
+		// available", because the fix is signing in.
+		if (strstr(page, "访问已达限额") || strstr(page, "今日访问已达限额")) {
+			set_error("24bit 今日访问已达限额，请登录 24bit 账号");
+		} else {
+			set_error("这个音质暂不可用");
+		}
+		free(page);
 		return false;
 	}
+	free(page);
 	json_doc_t doc;
 	if (!json_parse(obj, &doc)) {
 		set_error("24bit 页面数据无法解析");
@@ -437,6 +544,76 @@ bool bit24_allow_download(const bit24_item_t *item, const char *type) {
 	}
 	json_free(&doc);
 	return allowed;
+}
+
+bool bit24_login(const char *account, const char *password) {
+	set_error("");
+	if (!account || !account[0] || !password || !password[0]) {
+		set_error("请输入账号和密码");
+		return false;
+	}
+	char a[256], p[256];
+	if (!json_string(account, a, sizeof(a)) || !json_string(password, p, sizeof(p))) {
+		set_error("账号或密码太长");
+		return false;
+	}
+	char body[700];
+	snprintf(body, sizeof(body), "{\"account\":%s,\"password\":%s}", a, p);
+	char *resp = NULL;
+	size_t resp_len = 0;
+	int status = 0;
+	if (!api_post("/user/login", body, &resp, &resp_len, &status) || !resp) {
+		set_error(status == 0 ? "无法连接 24bit 站点" : "24bit 登录失败");
+		free(resp);
+		return false;
+	}
+	json_doc_t doc;
+	bool parsed = json_parse(resp, &doc);
+	free(resp);
+	if (!parsed) {
+		set_error("24bit 返回了无法识别的数据");
+		return false;
+	}
+	int root = json_root(&doc);
+	bool ok = json_obj_bool(&doc, root, "status", false);
+	char new_account[128] = "", new_token[256] = "";
+	if (ok) {
+		int result = json_get(&doc, root, "result");
+		if (result >= 0 && doc.toks[result].type == JSON_OBJECT) {
+			field_str(&doc, result, "account", new_account, sizeof(new_account));
+			field_str(&doc, result, "token", new_token, sizeof(new_token));
+		}
+		if (!new_token[0]) {
+			field_str(&doc, root, "token", new_token, sizeof(new_token));
+			field_str(&doc, root, "account", new_account, sizeof(new_account));
+		}
+	}
+	if (!ok || !new_token[0]) {
+		char message[128] = "";
+		int result = json_get(&doc, root, "result");
+		if (result >= 0 && doc.toks[result].type == JSON_OBJECT) {
+			json_obj_str(&doc, result, "message", message, sizeof(message));
+		}
+		set_error(message[0] ? message : "登录失败，请检查账号和密码");
+		json_free(&doc);
+		return false;
+	}
+	snprintf(session_account, sizeof(session_account), "%s", new_account[0] ? new_account : account);
+	snprintf(session_token, sizeof(session_token), "%s", new_token);
+	save_session();
+	json_free(&doc);
+	fprintf(stderr, "bit24: signed in as %s\n", session_account);
+	return true;
+}
+
+void bit24_logout(void) {
+	session_account[0] = '\0';
+	session_token[0] = '\0';
+	char path[600];
+	session_path(path, sizeof(path));
+	if (path[0]) {
+		remove(path);
+	}
 }
 
 static bool ensure_dir(const char *path) {
@@ -606,6 +783,7 @@ bool bit24_download(const bit24_item_t *item, bit24_progress_cb cb, void *user, 
 		return false;
 	}
 	http_stream_t stream;
+	http_stream_set_user_agent(BIT24_USER_AGENT);
 	if (!http_stream_open(&stream, item->url, 30)) {
 		const char *why = http_last_error();
 		set_error(why && why[0] ? why : "无法连接音频服务器");

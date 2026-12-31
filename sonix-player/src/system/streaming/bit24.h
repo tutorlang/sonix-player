@@ -47,6 +47,14 @@ typedef struct {
 void bit24_set_root(const char *sd_root);
 const char *bit24_last_error(void);
 
+// Account session, saved beside the player's other settings on the card
+// (<sd_root>/.local/bit24.ini). The site's anonymous daily visit quota is low;
+// a signed-in account is what makes downloading work beyond a few pages.
+bool bit24_login(const char *account, const char *password);
+void bit24_logout(void);
+bool bit24_logged_in(void);
+const char *bit24_account(void);
+
 // Searches the site's online catalogue. Returns how many were written, or -1
 // with bit24_last_error() set.
 int bit24_search(const char *query, bit24_song_t *out, int max);
