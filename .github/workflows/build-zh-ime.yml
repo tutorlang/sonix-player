@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RELEASE_TAG: v1.3.4-pinyin.1-netease.3
+  RELEASE_TAG: v1.3.4-pinyin.1-netease.4
   BASE_TAG: build-base-r1-stock
   BUILD_REF: feat/netease
 
@@ -235,7 +235,7 @@ jobs:
           - 保留原有中文歌曲拼音排序与 A–Z 索引
           - 精简版：打包时用 \`--strip-debug-tools\` 去掉原厂调试工具（约省 4.5 MB），rootfs 更小更稳
           - 新增网易云音乐（测试版 MVP）：搜索歌曲、扫码登录、128 kbps 试听/播放（Tidal/Qobuz 暂时保留，下一步移除）
-          - 扫码登录改用网易云桌面端 EAPI（interface3）协议，并保留旧接口兜底
+          - 扫码登录二维码补上新版客户端要求的 chainId 与 sDeviceId，并记录二维码 URL
           ${STREAMLINE}
           - 固件：\`r1.upt\`，仅适用于 HiBy R1，请勿刷到 R3 Pro II
           - SHA-256: \`${SHA256}\`
