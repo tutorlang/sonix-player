@@ -41,6 +41,20 @@ typedef struct {
 	int duration; // seconds
 } netease_track_t;
 
+// A singer returned by a search of artists (type=100 in the search API).
+typedef struct {
+	long long id;
+	char name[NETEASE_NAME_MAX];
+	int song_count; // how many songs the site files under the artist, 0 unknown
+} netease_artist_t;
+
+// A record returned by a search of albums (type=10).
+typedef struct {
+	long long id;
+	char name[NETEASE_TITLE_MAX];
+	char artist[NETEASE_NAME_MAX];
+} netease_album_t;
+
 typedef struct {
 	long long id;
 	char name[96];
@@ -56,9 +70,37 @@ const char *netease_display_name(void);
 const char *netease_last_error(void);
 void netease_logout(void);
 
+typedef struct {
+	long long id;
+	char name[96];
+	int track_count;
+	int special; // playlist specialType; 5 is 我喜欢的音乐
+} netease_playlist_t;
+
 // Searches songs. Returns how many were written (0 for none), or -1 on error
 // with netease_last_error() set.
 int netease_search(const char *query, netease_track_t *out, int max);
+
+// The same search over the other kinds the one endpoint answers: artists
+// (type=100), albums (type=10) and playlists (type=1000). One request each, at
+// most NETEASE_SEARCH_LIMIT entries. -1 with netease_last_error() on failure.
+#define NETEASE_MAX_ARTISTS 50
+#define NETEASE_MAX_ALBUMS 50
+int netease_search_artists(const char *query, netease_artist_t *out, int max);
+int netease_search_albums(const char *query, netease_album_t *out, int max);
+int netease_search_playlists(const char *query, netease_playlist_t *out, int max);
+
+// One artist's songs (the site's own order: its most played first), a page of
+// at most a hundred ids per call. Needs no session.
+int netease_artist_songs(long long artist, netease_track_t *out, int max);
+
+// One album's songs, in running order.
+int netease_album_songs(long long album, netease_track_t *out, int max);
+
+// The songs in the account's own cloud drive (我的音乐云盘): what the user
+// uploaded, which plays at the bitrate of the uploaded file -- the one place a
+// free account hears FLAC. Needs a signed-in session; -1 with the reason set.
+int netease_cloud_songs(netease_track_t *out, int max);
 
 // Daily recommendations. With a signed-in session this asks for the day's
 // personal list; without one it falls back to the public new-song picks so the
@@ -133,12 +175,6 @@ const char *netease_quality_tag(int index);
 void netease_set_quality_index(int index);
 int netease_quality_index(void);
 
-typedef struct {
-	long long id;
-	char name[96];
-	int track_count;
-	int special; // playlist specialType; 5 is 我喜欢的音乐
-} netease_playlist_t;
 
 // The songs in 我喜欢的音乐 (up to NETEASE_MAX_TRACKS, newest first as the
 // server lists them). Needs a signed-in session; -1 with the reason set.

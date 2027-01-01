@@ -17,6 +17,13 @@
 #define NETEASE_DESKTOP_UA                                                                                             \
 	"Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 "                   \
 	"Chrome/91.0.4472.164 NeteaseMusicDesktop/2.10.2.200154"
+// What the plain (un-signed) API calls say they are. NetEase's risk control
+// answers a bare program's User-Agent -- the player's own "SonixPlayer/1.0" --
+// with 405 操作频繁 after a few requests, and the desktop client's name without
+// its eapi signature with 406, while a desktop browser's is left alone. The
+// eapi calls keep NETEASE_DESKTOP_UA, which is what they are supposed to be.
+#define NETEASE_BROWSER_UA                                                                                             \
+	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 #define API_TIMEOUT_SECS 25
 #define API_BODY_LIMIT (1536u * 1024u)
 // Songs per API call. The search endpoint answers an empty body when asked for
@@ -291,9 +298,9 @@ static void build_headers(char *out, size_t size) {
 		snprintf(all + used, sizeof(all) - used, "%s__csrf=%s", used ? "; " : "", csrf);
 	}
 	if (all[0]) {
-		snprintf(out, size, "Cookie: %s\r\nReferer: https://music.163.com/\r\n", all);
+		snprintf(out, size, "Cookie: %s\r\nOrigin: https://music.163.com\r\nReferer: https://music.163.com/\r\n", all);
 	} else {
-		snprintf(out, size, "Referer: https://music.163.com/\r\n");
+		snprintf(out, size, "Origin: https://music.163.com\r\nReferer: https://music.163.com/\r\n");
 	}
 }
 
@@ -311,6 +318,7 @@ static bool api_get(const char *path, char **body, json_doc_t *doc, int *status_
 		.extra_headers = headers,
 		.want_error_body = true,
 		.allow_empty_body = true,
+		.user_agent = NETEASE_BROWSER_UA,
 	};
 	size_t len = 0;
 	int status = 0;
@@ -353,6 +361,7 @@ static bool api_post_form(const char *path, const char *form, char **body, json_
 		.extra_headers = headers,
 		.want_error_body = true,
 		.allow_empty_body = true,
+		.user_agent = NETEASE_BROWSER_UA,
 	};
 	size_t len = 0;
 	int status = 0;
@@ -449,7 +458,7 @@ static bool eapi_post(const char *api_path, const char *payload, char **body, js
 		}
 	}
 	char headers[5600];
-	snprintf(headers, sizeof(headers), "Cookie: %s\r\nReferer: https://music.163.com/\r\n", cookies);
+	snprintf(headers, sizeof(headers), "Cookie: %s\r\nOrigin: https://music.163.com\r\nReferer: https://music.163.com/\r\n", cookies);
 	http_req_t req = {
 		.method = "POST",
 		.body = form,
@@ -705,6 +714,386 @@ int netease_search(const char *query, netease_track_t *out, int max) {
 			break;
 		}
 	}
+	return written;
+}
+
+// One page of the search endpoint for the kinds other than songs: the same
+// endpoint answers artists (type=100), albums (type=10) and playlists
+// (type=1000), one request each, at most NETEASE_SEARCH_LIMIT entries. Returns
+// the "result" object, or -1 with the error set.
+static int search_result(const char *query, int type, char **body, json_doc_t *doc) {
+	clear_error();
+	if (!query || !query[0]) {
+		set_error("搜索内容为空");
+		return -1;
+	}
+	char encoded[768];
+	if (!http_url_encode(query, encoded, sizeof(encoded)) || !encoded[0]) {
+		set_error("搜索内容太长");
+		return -1;
+	}
+	char path[1400];
+	snprintf(path, sizeof(path), "/api/search/get/web?s=%s&type=%d&limit=%d&offset=0", encoded, type,
+			 NETEASE_SEARCH_LIMIT);
+	int status = 0;
+	if (!api_get(path, body, doc, &status)) {
+		return -1;
+	}
+	int root = json_root(doc);
+	long code = json_obj_long(doc, root, "code", 200);
+	if (code != 200) {
+		note_api_message(doc, root, code);
+		api_done(*body, doc);
+		*body = NULL;
+		return -1;
+	}
+	int result = json_get(doc, root, "result");
+	if (result < 0) {
+		api_done(*body, doc);
+		*body = NULL;
+		return -1;
+	}
+	return result;
+}
+
+int netease_search_artists(const char *query, netease_artist_t *out, int max) {
+	clear_error();
+	if (!out || max <= 0) {
+		set_error("搜索参数无效");
+		return -1;
+	}
+	if (max > NETEASE_MAX_ARTISTS) {
+		max = NETEASE_MAX_ARTISTS;
+	}
+	if (max > NETEASE_SEARCH_LIMIT) {
+		max = NETEASE_SEARCH_LIMIT;
+	}
+	char *body = NULL;
+	json_doc_t doc;
+	int result = search_result(query, 100, &body, &doc);
+	if (result < 0) {
+		return -1;
+	}
+	int artists = json_get(&doc, result, "artists");
+	int count = json_len(&doc, artists);
+	int written = 0;
+	for (int i = 0; i < count && written < max; i++) {
+		int o = json_at(&doc, artists, i);
+		long long id = json_obj_llong(&doc, o, "id", 0);
+		char name[NETEASE_NAME_MAX] = "";
+		if (id <= 0 || !json_obj_str(&doc, o, "name", name, sizeof(name)) || !name[0]) {
+			continue;
+		}
+		memset(&out[written], 0, sizeof(out[written]));
+		out[written].id = id;
+		snprintf(out[written].name, sizeof(out[written].name), "%s", name);
+		out[written].song_count = (int)json_obj_long(&doc, o, "musicSize", 0);
+		written++;
+	}
+	api_done(body, &doc);
+	return written;
+}
+
+int netease_search_albums(const char *query, netease_album_t *out, int max) {
+	clear_error();
+	if (!out || max <= 0) {
+		set_error("搜索参数无效");
+		return -1;
+	}
+	if (max > NETEASE_MAX_ALBUMS) {
+		max = NETEASE_MAX_ALBUMS;
+	}
+	if (max > NETEASE_SEARCH_LIMIT) {
+		max = NETEASE_SEARCH_LIMIT;
+	}
+	char *body = NULL;
+	json_doc_t doc;
+	int result = search_result(query, 10, &body, &doc);
+	if (result < 0) {
+		return -1;
+	}
+	int albums = json_get(&doc, result, "albums");
+	int count = json_len(&doc, albums);
+	int written = 0;
+	for (int i = 0; i < count && written < max; i++) {
+		int o = json_at(&doc, albums, i);
+		long long id = json_obj_llong(&doc, o, "id", 0);
+		char name[NETEASE_TITLE_MAX] = "";
+		if (id <= 0 || !json_obj_str(&doc, o, "name", name, sizeof(name)) || !name[0]) {
+			continue;
+		}
+		memset(&out[written], 0, sizeof(out[written]));
+		out[written].id = id;
+		snprintf(out[written].name, sizeof(out[written].name), "%s", name);
+		// The album names its artist in a single object; some answers carry a
+		// list instead, so both are read.
+		int artist = json_get(&doc, o, "artist");
+		if (artist < 0 || !json_obj_str(&doc, artist, "name", out[written].artist, sizeof(out[written].artist))) {
+			join_artists(&doc, json_get(&doc, o, "artists"), out[written].artist, sizeof(out[written].artist));
+		}
+		written++;
+	}
+	api_done(body, &doc);
+	return written;
+}
+
+int netease_search_playlists(const char *query, netease_playlist_t *out, int max) {
+	clear_error();
+	if (!out || max <= 0) {
+		set_error("搜索参数无效");
+		return -1;
+	}
+	if (max > NETEASE_SEARCH_LIMIT) {
+		max = NETEASE_SEARCH_LIMIT;
+	}
+	char *body = NULL;
+	json_doc_t doc;
+	int result = search_result(query, 1000, &body, &doc);
+	if (result < 0) {
+		return -1;
+	}
+	int playlists = json_get(&doc, result, "playlists");
+	int count = json_len(&doc, playlists);
+	int written = 0;
+	for (int i = 0; i < count && written < max; i++) {
+		int o = json_at(&doc, playlists, i);
+		long long id = json_obj_llong(&doc, o, "id", 0);
+		char name[96] = "";
+		if (id <= 0 || !json_obj_str(&doc, o, "name", name, sizeof(name)) || !name[0]) {
+			continue;
+		}
+		memset(&out[written], 0, sizeof(out[written]));
+		out[written].id = id;
+		snprintf(out[written].name, sizeof(out[written].name), "%s", name);
+		out[written].track_count = (int)json_obj_long(&doc, o, "trackCount", 0);
+		out[written].special = (int)json_obj_long(&doc, o, "specialType", 0);
+		written++;
+	}
+	api_done(body, &doc);
+	return written;
+}
+
+int netease_artist_songs(long long artist, netease_track_t *out, int max) {
+	clear_error();
+	if (artist <= 0 || !out || max <= 0) {
+		set_error("歌手参数无效");
+		return -1;
+	}
+	if (max > NETEASE_MAX_TRACKS) {
+		max = NETEASE_MAX_TRACKS;
+	}
+	// The artist's songs endpoint pages a hundred at a time, in the site's own
+	// order (its most played first); a page asking for less is one request.
+	int written = 0;
+	for (int offset = 0; offset < 1000 && written < max; offset += SONG_PAGE) {
+		int page = max - written;
+		if (page > SONG_PAGE) {
+			page = SONG_PAGE;
+		}
+		char path[256];
+		snprintf(path, sizeof(path), "/api/v1/artist/songs?id=%lld&limit=%d&offset=%d", artist, page, offset);
+		char *body = NULL;
+		json_doc_t doc;
+		int status = 0;
+		if (!api_get(path, &body, &doc, &status)) {
+			if (written > 0) {
+				break;
+			}
+			return -1;
+		}
+		int root = json_root(&doc);
+		long code = json_obj_long(&doc, root, "code", 200);
+		if (code != 200) {
+			if (written > 0) {
+				api_done(body, &doc);
+				break;
+			}
+			note_api_message(&doc, root, code);
+			api_done(body, &doc);
+			return -1;
+		}
+		int songs = json_get(&doc, root, "songs");
+		int count = json_len(&doc, songs);
+		for (int i = 0; i < count && written < max; i++) {
+			if (!parse_song_obj(&doc, json_at(&doc, songs, i), &out[written])) {
+				continue;
+			}
+			if (song_seen(out, written, out[written].id)) {
+				continue;
+			}
+			written++;
+		}
+		api_done(body, &doc);
+		if (count < page) {
+			break;
+		}
+	}
+	return written;
+}
+
+int netease_album_songs(long long album, netease_track_t *out, int max) {
+	clear_error();
+	if (album <= 0 || !out || max <= 0) {
+		set_error("专辑参数无效");
+		return -1;
+	}
+	if (max > NETEASE_MAX_TRACKS) {
+		max = NETEASE_MAX_TRACKS;
+	}
+	char path[128];
+	snprintf(path, sizeof(path), "/api/v1/album/%lld", album);
+	char *body = NULL;
+	json_doc_t doc;
+	int status = 0;
+	if (!api_get(path, &body, &doc, &status)) {
+		return -1;
+	}
+	int root = json_root(&doc);
+	long code = json_obj_long(&doc, root, "code", 200);
+	if (code != 200) {
+		note_api_message(&doc, root, code);
+		api_done(body, &doc);
+		return -1;
+	}
+	int songs = json_get(&doc, root, "songs");
+	int count = json_len(&doc, songs);
+	int written = 0;
+	for (int i = 0; i < count && written < max; i++) {
+		if (parse_song_obj(&doc, json_at(&doc, songs, i), &out[written])) {
+			written++;
+		}
+	}
+	api_done(body, &doc);
+	return written;
+}
+
+// The songs in the account's cloud drive (我的音乐云盘). The page carries the
+// song objects inline (simpleSong) and is asked for a hundred at a time; any
+// id the page names without one is fetched from song/detail afterwards, so a
+// changed answer still lists what it can.
+int netease_cloud_songs(netease_track_t *out, int max) {
+	clear_error();
+	if (!out || max <= 0) {
+		set_error("云盘参数无效");
+		return -1;
+	}
+	if (!netease_logged_in()) {
+		set_error("请先登录网易云");
+		return -1;
+	}
+	if (max > NETEASE_MAX_TRACKS) {
+		max = NETEASE_MAX_TRACKS;
+	}
+	long long *ids = NULL;
+	int nids = 0;
+	int ids_cap = 0;
+	int written = 0;
+	for (int offset = 0; offset < 1000 && written + nids < max; offset += SONG_PAGE) {
+		char path[128];
+		snprintf(path, sizeof(path), "/api/v1/cloud/get?limit=%d&offset=%d", SONG_PAGE, offset);
+		char *body = NULL;
+		json_doc_t doc;
+		int status = 0;
+		if (!api_get(path, &body, &doc, &status)) {
+			if (written > 0 || nids > 0) {
+				break;
+			}
+			return -1;
+		}
+		int root = json_root(&doc);
+		long code = json_obj_long(&doc, root, "code", 200);
+		if (code != 200) {
+			if (written > 0 || nids > 0) {
+				api_done(body, &doc);
+				break;
+			}
+			note_api_message(&doc, root, code);
+			api_done(body, &doc);
+			return -1;
+		}
+		int data = json_get(&doc, root, "data");
+		int count = json_len(&doc, data);
+		for (int i = 0; i < count && written + nids < max; i++) {
+			int item = json_at(&doc, data, i);
+			int simple = json_get(&doc, item, "simpleSong");
+			if (simple >= 0 && parse_song_obj(&doc, simple, &out[written]) &&
+				!song_seen(out, written, out[written].id)) {
+				written++;
+				continue;
+			}
+			long long id = json_obj_llong(&doc, item, "songId", 0);
+			if (id <= 0) {
+				id = json_obj_llong(&doc, item, "id", 0);
+			}
+			if (id <= 0 || song_seen(out, written, id)) {
+				continue;
+			}
+			if (nids == ids_cap) {
+				int cap = ids_cap ? ids_cap * 2 : 32;
+				if (cap > max) {
+					cap = max;
+				}
+				long long *grown = realloc(ids, sizeof(*ids) * (size_t)cap);
+				if (!grown) {
+					break;
+				}
+				ids = grown;
+				ids_cap = cap;
+			}
+			ids[nids++] = id;
+		}
+		bool more = json_obj_bool(&doc, root, "hasMore", count >= SONG_PAGE);
+		api_done(body, &doc);
+		if (!more) {
+			break;
+		}
+	}
+	if (nids > 0) {
+		for (int start = 0; start < nids && written < max; start += SONG_PAGE) {
+			int batch = nids - start;
+			if (batch > SONG_PAGE) {
+				batch = SONG_PAGE;
+			}
+			char path[1400];
+			int used = snprintf(path, sizeof(path), "/api/song/detail?ids=%%5B");
+			for (int i = 0; i < batch && used > 0 && (size_t)used < sizeof(path); i++) {
+				int n = snprintf(path + used, sizeof(path) - (size_t)used, "%s%lld", i ? "," : "", ids[start + i]);
+				if (n <= 0 || (size_t)(used + n) >= sizeof(path)) {
+					break;
+				}
+				used += n;
+			}
+			if ((size_t)used + 3 >= sizeof(path)) {
+				break;
+			}
+			memcpy(path + used, "%5D", 4);
+			char *page = NULL;
+			json_doc_t pd;
+			int pstatus = 0;
+			if (!api_get(path, &page, &pd, &pstatus)) {
+				break;
+			}
+			int proot = json_root(&pd);
+			long pcode = json_obj_long(&pd, proot, "code", 200);
+			if (pcode != 200) {
+				api_done(page, &pd);
+				break;
+			}
+			int songs = json_get(&pd, proot, "songs");
+			int count = json_len(&pd, songs);
+			for (int i = 0; i < count && written < max; i++) {
+				if (!parse_song_obj(&pd, json_at(&pd, songs, i), &out[written])) {
+					continue;
+				}
+				if (song_seen(out, written, out[written].id)) {
+					continue;
+				}
+				written++;
+			}
+			api_done(page, &pd);
+		}
+	}
+	free(ids);
 	return written;
 }
 

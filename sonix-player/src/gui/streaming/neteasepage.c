@@ -8,6 +8,7 @@
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/nowplaying/player.h"
 #include "src/gui/shell/confirm.h"
+#include "src/gui/shell/gridpage.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/keyboard.h"
 #include "src/gui/shell/settingsrow.h"
@@ -41,13 +42,13 @@
 // cover readers work unchanged.
 
 #define SEARCH_LIMIT 30
+// An artist's songs: one page of the site's own order, one request.
+#define ARTIST_SONG_LIMIT 100
 #define LOGIN_LIFETIME_SECS 300
 #define LOGIN_POLL_EVERY_SECS 2
 
 lv_obj_t *netease_screen;
 
-static lv_obj_t *account_value;
-static lv_obj_t *quality_value;
 static lv_obj_t *search_screen;
 static lv_obj_t *search_field;
 static keyboard_t *search_keyboard;
@@ -74,6 +75,42 @@ static int chart_count;
 static netease_playlist_t account_playlist_list[NETEASE_MAX_PLAYLISTS];
 static int account_playlist_count;
 
+// The home page: square tiles, like the main menu and the Music page. The
+// quality, cache and account tiles carry the current state as a second line,
+// repainted in place when it changes.
+static lv_obj_t *home_grid;
+enum {
+	TILE_DAILY = 0,
+	TILE_CHARTS,
+	TILE_LIKED,
+	TILE_PLAYLISTS,
+	TILE_SEARCH,
+	TILE_CLOUD,
+	TILE_QUALITY,
+	TILE_CACHE,
+	TILE_ACCOUNT,
+	TILE_COUNT,
+};
+
+// The lists a search over artists, albums or playlists lands on. One page
+// serves all three: a row per hit, and what its kind is decides where a tap
+// goes.
+typedef enum { PICK_ARTIST = 0, PICK_ALBUM, PICK_PLAYLIST } pick_kind_t;
+
+typedef struct {
+	char title[NETEASE_NAME_MAX];
+	char sub[64];
+	long long id;
+} pick_item_t;
+
+static lv_obj_t *pick_screen;
+static lv_obj_t *pick_container;
+static lv_obj_t *pick_empty;
+static lv_obj_t *pick_title;
+static pick_kind_t pick_kind;
+static pick_item_t pick_items[NETEASE_SEARCH_LIMIT];
+static int pick_count;
+
 typedef enum {
 	JOB_SEARCH = 0,
 	JOB_RECOMMEND,
@@ -90,6 +127,12 @@ typedef enum {
 	JOB_PLAYLISTS,
 	JOB_PLAYLIST_SONGS,
 	JOB_LIKE,
+	JOB_SEARCH_ARTISTS,
+	JOB_SEARCH_ALBUMS,
+	JOB_SEARCH_PLAYLISTS,
+	JOB_ARTIST_SONGS,
+	JOB_ALBUM_SONGS,
+	JOB_CLOUD,
 } job_kind_t;
 
 typedef struct {
@@ -112,9 +155,13 @@ typedef struct {
 	netease_track_t tracks[NETEASE_MAX_TRACKS];
 	netease_chart_t charts[NETEASE_MAX_CHARTS];
 	netease_playlist_t playlists[NETEASE_MAX_PLAYLISTS];
+	netease_artist_t artists[NETEASE_MAX_ARTISTS];
+	netease_album_t albums[NETEASE_MAX_ALBUMS];
 	int count;
 	int chart_count;
 	int account_playlist_count;
+	int artist_count;
+	int album_count;
 	char title[96];
 	int queue_index;
 	char key[NETEASE_LOGIN_KEY_MAX];
@@ -279,6 +326,50 @@ static void *worker_main(void *arg) {
 				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
 			}
 			break;
+		case JOB_SEARCH_ARTISTS:
+			res->artist_count = netease_search_artists(job.query, res->artists, NETEASE_MAX_ARTISTS);
+			if (res->artist_count < 0) {
+				res->artist_count = 0;
+				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
+			}
+			break;
+		case JOB_SEARCH_ALBUMS:
+			res->album_count = netease_search_albums(job.query, res->albums, NETEASE_MAX_ALBUMS);
+			if (res->album_count < 0) {
+				res->album_count = 0;
+				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
+			}
+			break;
+		case JOB_SEARCH_PLAYLISTS:
+			res->account_playlist_count = netease_search_playlists(job.query, res->playlists, NETEASE_SEARCH_LIMIT);
+			if (res->account_playlist_count < 0) {
+				res->account_playlist_count = 0;
+				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
+			}
+			break;
+		case JOB_ARTIST_SONGS:
+			res->count = netease_artist_songs(job.id, res->tracks, ARTIST_SONG_LIMIT);
+			snprintf(res->title, sizeof(res->title), "%s", job.title);
+			if (res->count < 0) {
+				res->count = 0;
+				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
+			}
+			break;
+		case JOB_ALBUM_SONGS:
+			res->count = netease_album_songs(job.id, res->tracks, NETEASE_MAX_TRACKS);
+			snprintf(res->title, sizeof(res->title), "%s", job.title);
+			if (res->count < 0) {
+				res->count = 0;
+				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
+			}
+			break;
+		case JOB_CLOUD:
+			res->count = netease_cloud_songs(res->tracks, NETEASE_MAX_TRACKS);
+			if (res->count < 0) {
+				res->count = 0;
+				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
+			}
+			break;
 		}
 
 		if (!gui_post(result_cb, res)) {
@@ -335,15 +426,17 @@ static void login_show_expired(const char *message) {
 // --- GUI callbacks ----------------------------------------------------------
 
 static void update_account_label(void) {
-	if (!account_value) {
+	if (!home_grid) {
 		return;
 	}
+	char text[192];
 	if (netease_logged_in()) {
 		const char *name = netease_display_name();
-		lv_label_set_text(account_value, name && name[0] ? name : "已登录");
+		snprintf(text, sizeof(text), "网易云账号\n%s", name && name[0] ? name : "已登录");
 	} else {
-		lv_label_set_text(account_value, "未登录");
+		snprintf(text, sizeof(text), "网易云账号\n未登录");
 	}
+	gridpage_set_tile(home_grid, TILE_ACCOUNT, NULL, text);
 }
 
 static void row_clicked_cb(lv_event_t *e);
@@ -418,6 +511,7 @@ static void show_track_result(const result_t *res, const char *title, const char
 
 static bool play_pending;
 static unsigned list_serial;
+static unsigned pick_serial;
 static unsigned charts_serial;
 static unsigned playlists_serial;
 static bool session_checked;
@@ -582,6 +676,160 @@ static void build_playlists_page(gui_config_t *cfg) {
 	lv_obj_set_hidden(playlists_empty, true);
 
 	switcher_attach_back_gesture(playlists_screen);
+}
+
+// --- hits from the other search kinds ---------------------------------------
+
+static void pick_row_clicked_cb(lv_event_t *e) {
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	int index = (int)(intptr_t)lv_event_get_user_data(e);
+	if (index < 0 || index >= pick_count) {
+		return;
+	}
+	job_t job = {0};
+	job.id = pick_items[index].id;
+	snprintf(job.title, sizeof(job.title), "%s", pick_items[index].title);
+	switch (pick_kind) {
+	case PICK_ARTIST:
+		job.kind = JOB_ARTIST_SONGS;
+		toast_busy("正在加载歌手歌曲…");
+		break;
+	case PICK_ALBUM:
+		job.kind = JOB_ALBUM_SONGS;
+		toast_busy("正在加载专辑…");
+		break;
+	default:
+		job.kind = JOB_PLAYLIST_SONGS;
+		toast_busy("正在加载歌单…");
+		break;
+	}
+	list_serial = submit_job(&job);
+}
+
+static void make_pick_row(int index) {
+	const pick_item_t *p = &pick_items[index];
+	lv_obj_t *row = lv_btn_create(pick_container);
+	lv_obj_set_size(row, lv_pct(100), 88);
+	lv_obj_add_style(row, &theme_style_card, 0);
+	lv_obj_add_style(row, &theme_style_card_pressed, LV_STATE_PRESSED);
+	lv_obj_set_style_radius(row, 12, 0);
+	lv_obj_set_style_border_width(row, 0, 0);
+	lv_obj_set_style_shadow_width(row, 0, 0);
+	lv_obj_set_style_pad_hor(row, 16, 0);
+	lv_obj_set_style_pad_ver(row, 0, 0);
+	lv_obj_set_scrollable(row, false);
+	lv_obj_set_flex_flow(row, LV_FLEX_FLOW_COLUMN);
+	lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+	lv_obj_set_event_bubble(row, true);
+	lv_obj_add_event_cb(row, pick_row_clicked_cb, LV_EVENT_CLICKED, (void *)(intptr_t)index);
+
+	lv_obj_t *title = lv_label_create(row);
+	lv_label_set_text(title, p->title);
+	lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
+	lv_obj_set_width(title, lv_pct(100));
+	lv_obj_set_height(title, lv_font_get_line_height(&font_ui_22));
+	lv_obj_add_style(title, &theme_style_text, 0);
+	lv_obj_set_style_text_font(title, &font_ui_22, 0);
+
+	if (p->sub[0]) {
+		lv_obj_t *sub = lv_label_create(row);
+		lv_label_set_text(sub, p->sub);
+		lv_label_set_long_mode(sub, LV_LABEL_LONG_DOT);
+		lv_obj_set_width(sub, lv_pct(100));
+		lv_obj_set_height(sub, lv_font_get_line_height(&font_ui_18));
+		lv_obj_add_style(sub, &theme_style_text_dim, 0);
+		lv_obj_set_style_text_font(sub, &font_ui_18, 0);
+	}
+}
+
+static void fill_pick_list(void) {
+	lv_obj_clean(pick_container);
+	for (int i = 0; i < pick_count; i++) {
+		make_pick_row(i);
+	}
+	lv_obj_set_hidden(pick_empty, pick_count != 0);
+}
+
+static void show_pick(pick_kind_t kind, int count, const char *title, const char *empty_text) {
+	pick_kind = kind;
+	pick_count = count;
+	if (pick_count > NETEASE_SEARCH_LIMIT) {
+		pick_count = NETEASE_SEARCH_LIMIT;
+	}
+	if (pick_count < 0) {
+		pick_count = 0;
+	}
+	if (pick_title) {
+		lv_label_set_text(pick_title, title);
+	}
+	lv_label_set_text(pick_empty, empty_text);
+	fill_pick_list();
+	switch_screen(pick_screen);
+}
+
+static void show_artist_results(const result_t *res) {
+	int n = res->artist_count;
+	if (n > NETEASE_MAX_ARTISTS) {
+		n = NETEASE_MAX_ARTISTS;
+	}
+	for (int i = 0; i < n; i++) {
+		memset(&pick_items[i], 0, sizeof(pick_items[i]));
+		snprintf(pick_items[i].title, sizeof(pick_items[i].title), "%s", res->artists[i].name);
+		if (res->artists[i].song_count > 0) {
+			snprintf(pick_items[i].sub, sizeof(pick_items[i].sub), "%d 首歌", res->artists[i].song_count);
+		}
+		pick_items[i].id = res->artists[i].id;
+	}
+	show_pick(PICK_ARTIST, n, "歌手", "没有找到歌手");
+}
+
+static void show_album_results(const result_t *res) {
+	int n = res->album_count;
+	if (n > NETEASE_MAX_ALBUMS) {
+		n = NETEASE_MAX_ALBUMS;
+	}
+	for (int i = 0; i < n; i++) {
+		memset(&pick_items[i], 0, sizeof(pick_items[i]));
+		snprintf(pick_items[i].title, sizeof(pick_items[i].title), "%s", res->albums[i].name);
+		snprintf(pick_items[i].sub, sizeof(pick_items[i].sub), "%s", res->albums[i].artist);
+		pick_items[i].id = res->albums[i].id;
+	}
+	show_pick(PICK_ALBUM, n, "专辑", "没有找到专辑");
+}
+
+static void show_playlist_results(const result_t *res) {
+	int n = res->account_playlist_count;
+	if (n > NETEASE_SEARCH_LIMIT) {
+		n = NETEASE_SEARCH_LIMIT;
+	}
+	for (int i = 0; i < n; i++) {
+		memset(&pick_items[i], 0, sizeof(pick_items[i]));
+		snprintf(pick_items[i].title, sizeof(pick_items[i].title), "%s", res->playlists[i].name);
+		if (res->playlists[i].track_count > 0) {
+			snprintf(pick_items[i].sub, sizeof(pick_items[i].sub), "%d 首", res->playlists[i].track_count);
+		}
+		pick_items[i].id = res->playlists[i].id;
+	}
+	show_pick(PICK_PLAYLIST, n, "歌单", "没有找到歌单");
+}
+
+static void build_pick_page(gui_config_t *cfg) {
+	pick_screen = lv_obj_create(NULL);
+	lv_obj_add_style(pick_screen, &theme_style_screen, 0);
+	pick_container = settingsrow_page(pick_screen, cfg, "搜索结果");
+	pick_title = settingsrow_page_title(pick_screen);
+
+	pick_empty = lv_label_create(pick_screen);
+	lv_label_set_text(pick_empty, "没有找到");
+	lv_obj_set_style_text_align(pick_empty, LV_TEXT_ALIGN_CENTER, 0);
+	lv_obj_add_style(pick_empty, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(pick_empty, &font_ui_24, 0);
+	lv_obj_align(pick_empty, LV_ALIGN_TOP_MID, 0, settingsrow_content_top(cfg) + 100);
+	lv_obj_set_hidden(pick_empty, true);
+
+	switcher_attach_back_gesture(pick_screen);
 }
 
 // Asks the worker to fetch the track at `index` ahead of time, unless it is
@@ -968,14 +1216,84 @@ static void result_cb(void *user) {
 		}
 		toast_success(res->count > 0 ? "已喜欢" : "已取消喜欢");
 		break;
+	case JOB_SEARCH_ARTISTS:
+		if (res->serial != pick_serial) {
+			break;
+		}
+		toast_busy_end();
+		if (res->error[0]) {
+			toast_error(res->error);
+			break;
+		}
+		show_artist_results(res);
+		break;
+	case JOB_SEARCH_ALBUMS:
+		if (res->serial != pick_serial) {
+			break;
+		}
+		toast_busy_end();
+		if (res->error[0]) {
+			toast_error(res->error);
+			break;
+		}
+		show_album_results(res);
+		break;
+	case JOB_SEARCH_PLAYLISTS:
+		if (res->serial != pick_serial) {
+			break;
+		}
+		toast_busy_end();
+		if (res->error[0]) {
+			toast_error(res->error);
+			break;
+		}
+		show_playlist_results(res);
+		break;
+	case JOB_ARTIST_SONGS:
+	case JOB_ALBUM_SONGS:
+		if (res->serial != list_serial) {
+			break;
+		}
+		toast_busy_end();
+		if (res->error[0]) {
+			toast_error(res->error);
+			break;
+		}
+		show_track_result(res, res->title, "没有找到歌曲");
+		break;
+	case JOB_CLOUD:
+		if (res->serial != list_serial) {
+			break;
+		}
+		toast_busy_end();
+		if (res->error[0]) {
+			toast_error(res->error);
+			break;
+		}
+		show_track_result(res, "我的音乐云盘", "云盘里没有歌曲");
+		break;
 	}
 	free(res);
 }
 
 // --- pages ------------------------------------------------------------------
 
-static void search_accept_cb(lv_event_t *e) {
-	(void)e;
+// What the search page is looking for: songs by default, and the three other
+// kinds the same endpoint answers. The pills on the page pick one; a search
+// already typed runs again under the new kind.
+static int search_kind;
+static lv_obj_t *search_kind_pills[4];
+
+static void search_kind_refresh(void) {
+	for (int i = 0; i < 4; i++) {
+		if (search_kind_pills[i]) {
+			settingsrow_pill_active(search_kind_pills[i], i == search_kind);
+		}
+	}
+}
+
+// Trims the field and starts the search the chosen kind asks for.
+static void submit_search(void) {
 	if (!search_field) {
 		return;
 	}
@@ -994,10 +1312,49 @@ static void search_accept_cb(lv_event_t *e) {
 		return;
 	}
 	job_t job = {0};
-	job.kind = JOB_SEARCH;
 	snprintf(job.query, sizeof(job.query), "%s", start);
-	list_serial = submit_job(&job);
-	toast_busy("搜索中…");
+	switch (search_kind) {
+	case 1:
+		job.kind = JOB_SEARCH_ARTISTS;
+		pick_serial = submit_job(&job);
+		toast_busy("搜索歌手中…");
+		break;
+	case 2:
+		job.kind = JOB_SEARCH_ALBUMS;
+		pick_serial = submit_job(&job);
+		toast_busy("搜索专辑中…");
+		break;
+	case 3:
+		job.kind = JOB_SEARCH_PLAYLISTS;
+		pick_serial = submit_job(&job);
+		toast_busy("搜索歌单中…");
+		break;
+	default:
+		job.kind = JOB_SEARCH;
+		list_serial = submit_job(&job);
+		toast_busy("搜索中…");
+		break;
+	}
+}
+
+static void search_accept_cb(lv_event_t *e) {
+	(void)e;
+	submit_search();
+}
+
+static void search_kind_cb(lv_event_t *e) {
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	int kind = (int)(intptr_t)lv_event_get_user_data(e);
+	if (kind < 0 || kind > 3 || kind == search_kind) {
+		return;
+	}
+	search_kind = kind;
+	search_kind_refresh();
+	if (search_field && lv_textarea_get_text(search_field) && lv_textarea_get_text(search_field)[0]) {
+		submit_search();
+	}
 }
 
 static void open_daily_cb(lv_event_t *e) {
@@ -1053,8 +1410,10 @@ static void open_playlists_cb(lv_event_t *e) {
 }
 
 static void refresh_quality_label(void) {
-	if (quality_value) {
-		lv_label_set_text(quality_value, netease_quality_label(netease_quality_index()));
+	if (home_grid) {
+		char text[96];
+		snprintf(text, sizeof(text), "音质\n%s", netease_quality_label(netease_quality_index()));
+		gridpage_set_tile(home_grid, TILE_QUALITY, NULL, text);
 	}
 }
 
@@ -1088,8 +1447,6 @@ static void quality_row_cb(lv_event_t *e) {
 // directory is wiped on shutdown and on a firmware update anyway; this is for
 // the moment before that -- a full card, or the wish to start clean now.
 
-static lv_obj_t *cache_value;
-
 static void format_bytes(long long bytes, char *out, size_t size) {
 	const long long k = 1024;
 	if (bytes >= k * k * k) {
@@ -1104,10 +1461,12 @@ static void format_bytes(long long bytes, char *out, size_t size) {
 }
 
 static void refresh_cache_label(void) {
-	if (cache_value) {
-		char text[32];
-		format_bytes(neteasecache_used_bytes(), text, sizeof(text));
-		lv_label_set_text(cache_value, text);
+	if (home_grid) {
+		char used[32];
+		format_bytes(neteasecache_used_bytes(), used, sizeof(used));
+		char text[64];
+		snprintf(text, sizeof(text), "缓存\n%s", used);
+		gridpage_set_tile(home_grid, TILE_CACHE, NULL, text);
 	}
 }
 
@@ -1290,15 +1649,37 @@ static void build_login_page(gui_config_t *cfg) {
 static void build_search_page(gui_config_t *cfg) {
 	search_screen = lv_obj_create(NULL);
 	lv_obj_add_style(search_screen, &theme_style_screen, 0);
-	settingsrow_title(search_screen, cfg, "搜索歌曲");
+	settingsrow_title(search_screen, cfg, "搜索");
 	int top = settingsrow_content_top(cfg);
+
+	// The kind of hit wanted, as a row of pills above the field: songs,
+	// artists, albums or playlists.
+	static const char *kind_labels[4] = {"单曲", "歌手", "专辑", "歌单"};
+	lv_obj_t *kinds = lv_obj_create(search_screen);
+	lv_obj_set_size(kinds, cfg->screen_width - 2 * cfg->padding, LV_SIZE_CONTENT);
+	lv_obj_set_style_bg_opa(kinds, 0, 0);
+	lv_obj_set_style_border_width(kinds, 0, 0);
+	lv_obj_set_style_pad_all(kinds, 0, 0);
+	lv_obj_set_style_pad_gap(kinds, 10, 0);
+	lv_obj_set_scrollable(kinds, false);
+	lv_obj_set_flex_flow(kinds, LV_FLEX_FLOW_ROW);
+	lv_obj_set_flex_align(kinds, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	lv_obj_align(kinds, LV_ALIGN_TOP_LEFT, cfg->padding, top);
+	for (int i = 0; i < 4; i++) {
+		search_kind_pills[i] = settingsrow_pill(kinds, kind_labels[i], i, search_kind_cb);
+		// The four fit on one line only with a little less padding than a
+		// settings row gives its pills.
+		lv_obj_set_style_pad_hor(search_kind_pills[i], 18, 0);
+	}
+	search_kind_refresh();
+	int field_top = top + 56 + 12;
 
 	search_field = lv_textarea_create(search_screen);
 	lv_textarea_set_one_line(search_field, true);
-	lv_textarea_set_placeholder_text(search_field, "输入歌名、歌手或专辑");
+	lv_textarea_set_placeholder_text(search_field, "输入名字搜索");
 	lv_obj_set_size(search_field, cfg->screen_width - 2 * cfg->padding, 62);
 	lv_obj_set_scrollbar_mode(search_field, LV_SCROLLBAR_MODE_OFF);
-	lv_obj_align(search_field, LV_ALIGN_TOP_LEFT, cfg->padding, top);
+	lv_obj_align(search_field, LV_ALIGN_TOP_LEFT, cfg->padding, field_top);
 	lv_obj_add_style(search_field, &theme_style_card, 0);
 	lv_obj_set_style_radius(search_field, 12, 0);
 	lv_obj_set_style_border_width(search_field, 0, 0);
@@ -1345,6 +1726,41 @@ static void build_charts_page(gui_config_t *cfg) {
 	switcher_attach_back_gesture(charts_screen);
 }
 
+// --- tile actions ------------------------------------------------------------
+//
+// A tile's action is a plain function; the callbacks above all took the LVGL
+// event they ignore, so they are entered with a null one.
+
+static void tile_daily(void) { open_daily_cb(NULL); }
+
+static void tile_charts(void) { open_charts_cb(NULL); }
+
+static void tile_liked(void) { open_liked_cb(NULL); }
+
+static void tile_playlists(void) { open_playlists_cb(NULL); }
+
+static void tile_search(void) { open_search_cb(NULL); }
+
+static void tile_quality(void) { quality_row_cb(NULL); }
+
+static void tile_cache(void) { cache_row_cb(NULL); }
+
+static void tile_account(void) { account_row_cb(NULL); }
+
+static void tile_cloud(void) {
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	if (!netease_logged_in()) {
+		toast_error("请先登录网易云");
+		return;
+	}
+	job_t job = {0};
+	job.kind = JOB_CLOUD;
+	list_serial = submit_job(&job);
+	toast_busy("正在加载云盘…");
+}
+
 void neteasepage_init(gui_config_t *cfg) {
 	// "quality" is the ladder index. Older builds stored only "hq" (standard or
 	// 320k), so that decides for a config that has no index yet; a fresh install
@@ -1357,32 +1773,24 @@ void neteasepage_init(gui_config_t *cfg) {
 	}
 	apply_quality((int)quality);
 	netease_screen = lv_obj_create(NULL);
-	lv_obj_add_style(netease_screen, &theme_style_screen, 0);
-	lv_obj_t *home = settingsrow_page(netease_screen, cfg, "网易云音乐");
-
-	settingsrow_action(home, "每日推荐", open_daily_cb, NULL);
-	settingsrow_action(home, "排行榜", open_charts_cb, NULL);
-	settingsrow_action(home, "我喜欢的音乐", open_liked_cb, NULL);
-	settingsrow_action(home, "我的歌单", open_playlists_cb, NULL);
-	settingsrow_action(home, "搜索歌曲", open_search_cb, NULL);
-	settingsrow_add(home, "音质", &quality_value, quality_row_cb, NULL);
-	if (quality_value) {
-		lv_label_set_long_mode(quality_value, LV_LABEL_LONG_DOT);
-		lv_obj_set_style_max_width(quality_value, lv_pct(60), 0);
-		lv_obj_set_height(quality_value, lv_font_get_line_height(&font_ui_24));
-	}
-	settingsrow_add(home, "缓存", &cache_value, cache_row_cb, NULL);
-	if (cache_value) {
-		lv_label_set_long_mode(cache_value, LV_LABEL_LONG_DOT);
-		lv_obj_set_style_max_width(cache_value, lv_pct(60), 0);
-		lv_obj_set_height(cache_value, lv_font_get_line_height(&font_ui_24));
-	}
-	settingsrow_add(home, "网易云账号", &account_value, account_row_cb, NULL);
-	if (account_value) {
-		lv_label_set_long_mode(account_value, LV_LABEL_LONG_DOT);
-		lv_obj_set_style_max_width(account_value, lv_pct(60), 0);
-		lv_obj_set_height(account_value, lv_font_get_line_height(&font_ui_24));
-	}
+	settingsrow_title(netease_screen, cfg, "网易云音乐");
+	// The page's tiles: the same square cards as the main menu and the Music
+	// page, 2 x 3 with the rest a scroll away. Each one opens what the list of
+	// rows above used to, and the last three carry their current state on a
+	// second line.
+	static const grid_entry_t tiles[TILE_COUNT] = {
+		[TILE_DAILY] = {"每日推荐", &icon_sun, NULL, tile_daily},
+		[TILE_CHARTS] = {"排行榜", &icon_list_music, NULL, tile_charts},
+		[TILE_LIKED] = {"我喜欢的音乐", &icon_star_filled, NULL, tile_liked},
+		[TILE_PLAYLISTS] = {"我的歌单", &icon_menu_playlist, NULL, tile_playlists},
+		[TILE_SEARCH] = {"搜索", &icon_search, NULL, tile_search},
+		[TILE_CLOUD] = {"我的音乐云盘", &icon_files_music, NULL, tile_cloud},
+		[TILE_QUALITY] = {"音质", &icon_radio_quality, NULL, tile_quality},
+		[TILE_CACHE] = {"缓存", &icon_download, NULL, tile_cache},
+		[TILE_ACCOUNT] = {"网易云账号", &icon_artist, NULL, tile_account},
+	};
+	home_grid = gridpage_build(netease_screen, cfg, tiles, TILE_COUNT, 2, 3, true);
+	gridpage_set_scrolling(home_grid);
 	refresh_quality_label();
 	refresh_cache_label();
 	update_account_label();
@@ -1390,10 +1798,10 @@ void neteasepage_init(gui_config_t *cfg) {
 	build_list_page(cfg);
 	build_charts_page(cfg);
 	build_playlists_page(cfg);
+	build_pick_page(cfg);
 	build_search_page(cfg);
 	build_login_page(cfg);
 	lv_obj_add_event_cb(netease_screen, home_loaded_cb, LV_EVENT_SCREEN_LOADED, NULL);
-	switcher_attach_back_gesture(netease_screen);
 	device_state_add_prepare_cb(neteasepage_prepare_track);
 	start_worker();
 }
