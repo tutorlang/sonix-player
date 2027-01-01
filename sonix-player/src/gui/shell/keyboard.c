@@ -1,8 +1,6 @@
 #include "keyboard.h"
 
 #include "src/gui/shell/popover.h"
-#include "src/system/input/jpdict.h"
-#include "src/system/input/kana.h"
 #include "src/system/input/kblayout.h"
 #include "src/system/input/pydict.h"
 
@@ -30,26 +28,15 @@
 
 #define KB_MAX_KEYS KB_LAYOUT_MAX_KEYS
 
-// What the Japanese layout's letter rows type: romaji turned into hiragana or
-// into katakana, or the Latin letters as they are. The key beside "123" steps
-// through them. A keyboard opens in KB_JP_DEFAULT_MODE; password fields are
-// always typed as Latin, whatever this says.
-enum { KB_JP_HIRAGANA = 0, KB_JP_KATAKANA, KB_JP_LATIN, KB_JP_MODE_COUNT };
-#define KB_JP_DEFAULT_MODE KB_JP_HIRAGANA
-
 // The Chinese layout's two modes: pinyin (letters become a reading, the strip
-// offers characters and words) and plain Latin letters for English. The same
-// jp_mode field carries it: the two layouts never show at once.
+// offers characters and words) and plain Latin letters for English.
 enum { KB_CN_PINYIN = 0, KB_CN_LATIN, KB_CN_MODE_COUNT };
 #define KB_CN_DEFAULT_MODE KB_CN_PINYIN
 
-// The kanji candidates offered for the hiragana before the caret (jpdict.c):
-// how many buttons the strip has (a reading can have dozens of candidates, so
-// the strip pages through them with a key at its end), and how many characters
-// back a reading may start.
+// The candidates offered for the reading before the caret (pydict.c): how many
+// buttons the strip has (a reading can have a hundred candidates, so the strip
+// pages through them with a key at its end).
 #define KB_CAND_PAGE 6
-#define KB_CAND_READING_CHARS 8
-#define KB_CAND_READING_BYTES (3 * KB_CAND_READING_CHARS + 1)
 
 // A letter key's event user data is the instance and the index packed
 // together, because LVGL gives a callback exactly one pointer. One set per
@@ -66,7 +53,7 @@ typedef struct {
 
 // The symbol page. Kept here and not in the layout table because it does not
 // change with the alphabet: the digits and the punctuation are the same
-// whether the letters around them are Latin or Cyrillic, which is how a phone
+// whatever letters the layout around them has, which is how a phone
 // behaves too. Three rows, so it drops into the same three rows the letters
 // use.
 static const char *const KB_SYM_ROWS[KB_LAYOUT_ROWS] = {
@@ -96,22 +83,6 @@ static const char *const KB_SYM2_ROWS[KB_LAYOUT_ROWS] = {
 // exists in both modes; in number mode shift turns to the second symbol set.
 // ---------------------------------------------------------------------------
 #define KB_T9_KEYS KB_LAYOUT_T9_KEYS
-#define KB_T9_MAX_KEYS KANA_KEY_COUNT // the kana pad's keys share the T9 key handler and its references
-#define KB_KP_KEYS KANA_KEY_COUNT	  // the keys of the Japanese kana pad
-
-// The dakuten / handakuten / small-kana key is three labels in a row (the voiced
-// mark, "small", the half-voiced mark), so that the gaps between them can be set
-// one by one: the two marks are spacing characters whose ink sits in a corner of
-// their cell, and in a single label the gaps came out unequal.
-#define KB_MARK_GAP_BEFORE 0	 // pixels between the voiced mark and "small"
-#define KB_MARK_GAP_AFTER 3		 // pixels between "small" and the half-voiced mark
-#define KB_MARK_SHIFT_DAKUTEN 15 // pixels the voiced mark is drawn to the right: its ink is in the left of its cell
-#define KB_PUNCT_SHIFT 6		 // pixels the punctuation key's label is drawn to the right: same reason
-
-// A finger that travels this many pixels across a kana key before it lifts has
-// flicked it (kana_flick_dir): the kana of that direction is written, and the
-// key is not tapped. Less than this, and it is a tap.
-#define KB_FLICK_THRESHOLD 22
 #define KB_T9_COMMIT_MS 800
 
 // Number mode: the digit first, then the sixteen symbols of the first QWERTY
@@ -164,7 +135,7 @@ struct keyboard_s {
 	lv_obj_t *t9_shift_btn;
 	lv_obj_t *t9_shift_icon;
 	lv_obj_t *t9_accept_btn;
-	key_ref_t t9_refs[KB_T9_MAX_KEYS];
+	key_ref_t t9_refs[KB_T9_KEYS];
 	int t9_last_key; // -1 = no pending character
 	int t9_tap;		 // position in the key's cycle
 	lv_timer_t *t9_timer; // the pause that commits the character
@@ -189,55 +160,31 @@ struct keyboard_s {
 	int variant_sel; // -1 while the strip is closed
 	bool variant_swallow;
 
-	// Japanese: the romaji that has not become kana yet (it is written into the
-	// field as typed, see kana_edit_key), where the caret stood after it so a
-	// tap elsewhere in the field is noticed, and the mode key beside "123" on the
-	// QWERTY rows. The kana pad is the third panel of the tray, a ten-key layout
-	// that is shown in place of the T9 panel for the Japanese layout while it
-	// types kana (kb_show_panel).
-	kana_t kana;
-	uint32_t kana_cursor;
-	uint8_t jp_mode;
-	lv_obj_t *jp_btn;
-	lv_obj_t *jp_label;
-	lv_obj_t *kpad;
-	lv_obj_t *kp_label[KB_KP_KEYS];
-	lv_obj_t *kp_jp_label;
-	lv_obj_t *kp_accept_btn;
-	bool kana_overflow; // a letter did not fit in the field (max length) while it was being written
+	// The Chinese layout's mode: pinyin or plain Latin letters. The mode key
+	// beside "123" on the QWERTY rows switches it.
+	uint8_t ime_mode;
 
-	// The Japanese parts (mode key, kana pad, candidate strip) are built the first
-	// time the layout is Japanese (kb_japanese_ensure), so that a keyboard that never
-	// types Japanese does not carry their objects. What building them needs is kept.
-	bool jp_built;
-	int jp_width, jp_height, jp_row_h, jp_key_w;
+	// The input-method parts (mode key and candidate strip) are built the first
+	// time the layout is Chinese (kb_ime_ensure), so that a keyboard that never
+	// types Chinese does not carry their objects. What building them needs is
+	// kept.
+	bool ime_built;
+	int ime_width, ime_height, ime_row_h, ime_key_w;
 	lv_obj_t *qwerty_row4;
-	const lv_image_dsc_t *accept_icon;
-	const char *accept_text;
-	lv_event_cb_t on_accept;
-	void *accept_user;
-	lv_obj_t *kp_btn[KB_KP_KEYS];
-	int flick_x, flick_y; // where the finger went down on a kana key
-	kana_dir_t flick_dir; // the direction it was last taking
-	bool flick_consumed;  // the release was a flick: the click after it is not a tap
 
-	// Kanji candidates: the strip above the tray (it lives in the host page, like
-	// the bubble), one button per candidate of the page shown, and what it was
-	// built from -- the reading, how many characters of the field that is, and the
-	// entry's hit. The field is the only truth: the strip is rebuilt from the text
-	// before the caret after every edit (kb_cand_refresh), and checked again before
-	// a pick.
+	// The candidate strip above the tray (it lives in the host page, like the
+	// bubble), one button per candidate of the page shown, and what it was built
+	// from -- the reading, how many characters of the field that is, and the
+	// entry's hit. The field is the only truth: the strip is rebuilt from the
+	// text before the caret after every edit (kb_cand_refresh), and checked
+	// again before a pick.
 	lv_obj_t *cand_bar;
 	lv_obj_t *cand_list;
 	lv_obj_t *cand_next;
 	lv_obj_t *cand_btn[KB_CAND_PAGE];
 	lv_obj_t *cand_label[KB_CAND_PAGE];
 	key_ref_t cand_refs[KB_CAND_PAGE];
-	jpdict_hit_t cand_hit;
-	char cand_reading[KB_CAND_READING_BYTES];
-	// The Chinese strip's own hit and reading: pinyin before the caret, matched
-	// in pydict.c. The page number and the character count are shared with the
-	// Japanese strip.
+	// Pinyin before the caret, matched in pydict.c.
 	pydict_hit_t py_hit;
 	char py_reading[PYDICT_READING_BYTES];
 	unsigned cand_chars;
@@ -287,109 +234,35 @@ static lv_color_t kb_tray_color(void) {
 }
 
 // ---------------------------------------------------------------------------
-// Japanese: romaji to kana on the letter rows (kana.c)
+// Candidates: Chinese characters and words (pydict.c)
+//
+// There is no pre-edit string: what is typed is already in the field. The
+// candidates are offered for the pinyin letters before the caret, and picking
+// one swaps that run for the candidate. The reading is offered again after
+// every edit, so the strip is only ever as old as the last key. The mode key
+// decides whether the layout types through it at all.
 // ---------------------------------------------------------------------------
 
-// A password is typed as Latin, whatever the Japanese mode key was left at.
+static bool kb_is_chinese(const keyboard_t *kb) { return kb->layout == KB_LAYOUT_CHINESE; }
+
+// A password is typed as Latin, whatever the mode key was left at. A password
+// field is also always typed on the QWERTY panel.
 static bool kb_is_password(const keyboard_t *kb) { return kb->field && lv_textarea_get_password_mode(kb->field); }
 
-// The mode of the Japanese layout as it is in force.
-static uint8_t kb_jp_mode_now(const keyboard_t *kb) { return kb_is_password(kb) ? KB_JP_LATIN : kb->jp_mode; }
-
-// Romaji becomes kana on the letter rows of the Japanese layout, except in a
-// password, where what is typed has to be what is stored.
-static bool kb_romaji_active(const keyboard_t *kb) { return kb->layout == KB_LAYOUT_JAPANESE && !kb->symbols && kb->jp_mode != KB_JP_LATIN && kb->field && !lv_textarea_get_password_mode(kb->field); }
-
-// The keypad shows kana, not Latin letters or digits: the Japanese layout, in
-// hiragana or katakana, on the letters page.
-static bool kb_t9_kana(const keyboard_t *kb) { return kb->layout == KB_LAYOUT_JAPANESE && kb->jp_mode != KB_JP_LATIN && !kb->t9_numbers; }
-
-// Which of the three panels of the tray is showing. The QWERTY is the default
-// and the T9 panel is for [other] keyboard_t9. On the Japanese layout the T9
-// setting shows the kana pad, with the ten-key layout of a Japanese phone;
-// Latin letters ("A" on the mode key) are typed on the QWERTY, since "abc" on
-// ten keys is of no use for romaji. The number page is the T9 panel's. A password
-// field is always typed on the QWERTY.
+// Which of the two panels of the tray is showing. The QWERTY is the default and
+// the T9 panel is for [other] keyboard_t9.
 static void kb_show_panel(keyboard_t *kb) {
 	if (!kb->qwerty || !kb->t9) {
 		return;
 	}
 	bool t9 = config_get_int("other", "keyboard_t9", 0) != 0;
-	bool japanese = kb->layout == KB_LAYOUT_JAPANESE && !kb->t9_numbers;
-	// What is typed into a password has to be what is stored: Latin, on the QWERTY.
-	bool password = kb->field && lv_textarea_get_password_mode(kb->field);
-	bool kana_pad = kb->kpad && t9 && japanese && kb->jp_mode != KB_JP_LATIN && !password;
-	bool qwerty = !t9 || (japanese && (kb->jp_mode == KB_JP_LATIN || password));
-	if (kb->kpad) {
-		lv_obj_set_hidden(kb->kpad, !kana_pad);
-	}
-	lv_obj_set_hidden(kb->qwerty, !qwerty);
-	lv_obj_set_hidden(kb->t9, qwerty || kana_pad);
+	lv_obj_set_hidden(kb->qwerty, t9);
+	lv_obj_set_hidden(kb->t9, !t9);
 }
-
-static void kb_kana_erase(void *ctx, int count) {
-	keyboard_t *kb = ctx;
-	for (int i = 0; i < count; i++) {
-		lv_textarea_delete_char(kb->field);
-	}
-}
-
-// How many characters (not bytes) a UTF-8 text has.
-static unsigned kb_utf8_count(const char *text) {
-	unsigned count = 0;
-	for (; *text; text++) {
-		if (((unsigned char)*text & 0xC0) != 0x80) {
-			count++;
-		}
-	}
-	return count;
-}
-
-static void kb_kana_insert(void *ctx, const char *text) {
-	keyboard_t *kb = ctx;
-	uint32_t before = lv_textarea_get_cursor_pos(kb->field);
-	lv_textarea_add_text(kb->field, text);
-	if (lv_textarea_get_cursor_pos(kb->field) - before < kb_utf8_count(text)) {
-		kb->kana_overflow = true; // a field with a maximum length is full
-	}
-}
-
-static const kana_sink_t KB_KANA_SINK = {kb_kana_erase, kb_kana_insert};
-
-// The waiting letters are in the field, in front of the caret. If the caret has
-// been moved since, they are ordinary text now and are left alone.
-static void kb_kana_check_caret(keyboard_t *kb) {
-	if (kana_pending(&kb->kana)[0] && (!kb->field || lv_textarea_get_cursor_pos(kb->field) != kb->kana_cursor)) {
-		kana_reset(&kb->kana);
-	}
-}
-
-// Settles what is waiting: a lone "n" becomes the kana n, other letters stay as typed.
-static void kb_kana_flush(keyboard_t *kb) {
-	kb_kana_check_caret(kb);
-	if (kana_pending(&kb->kana)[0]) {
-		kana_edit_flush(&kb->kana, kb->jp_mode == KB_JP_KATAKANA, &KB_KANA_SINK, kb);
-	}
-}
-
-// ---------------------------------------------------------------------------
-// Candidates: Japanese kanji (jpdict.c) and Chinese characters and words
-// (pydict.c)
-//
-// There is no pre-edit string: what is typed is already in the field. The
-// candidates are offered for the run before the caret -- hiragana in the
-// Japanese layout, pinyin letters in the Chinese one -- and picking one swaps
-// that run for the candidate. The reading is offered again after every edit,
-// so the strip is only ever as old as the last key. Both layouts share the
-// strip; the mode key decides whether the layout types through it at all.
-// ---------------------------------------------------------------------------
-
-static bool kb_is_chinese(const keyboard_t *kb) { return kb->layout == KB_LAYOUT_CHINESE; }
 
 static void kb_cand_hide(keyboard_t *kb) {
 	kb->cand_chars = 0;
 	kb->cand_page = 0;
-	kb->cand_reading[0] = '\0';
 	kb->py_reading[0] = '\0';
 	if (kb->cand_bar) {
 		lv_obj_set_hidden(kb->cand_bar, true);
@@ -397,40 +270,23 @@ static void kb_cand_hide(keyboard_t *kb) {
 }
 
 // Candidates are offered while typing through the input method of the layout:
-// hiragana in the Japanese layout, pinyin in the Chinese one, in a field that
-// is not a password, with the keyboard on screen.
+// pinyin in the Chinese one, in a field that is not a password, with the
+// keyboard on screen.
 static bool kb_cand_active(const keyboard_t *kb) {
 	if (!kb->field || lv_textarea_get_password_mode(kb->field) || kb->symbols || kb->t9_numbers || !kb->tray || lv_obj_is_hidden(kb->tray)) {
 		return false;
 	}
-	if (kb->layout == KB_LAYOUT_JAPANESE) {
-		return kb->jp_mode == KB_JP_HIRAGANA;
-	}
-	if (kb->layout == KB_LAYOUT_CHINESE) {
-		return kb->jp_mode == KB_CN_PINYIN;
-	}
-	return false;
+	return kb->layout == KB_LAYOUT_CHINESE && kb->ime_mode == KB_CN_PINYIN;
 }
 
-// The candidates of the layout in use: the Japanese hit, or the Chinese one.
-static int kb_cand_total(const keyboard_t *kb) {
-	if (kb_is_chinese(kb)) {
-		return pydict_candidate_count(&kb->py_hit);
-	}
-	return kb->cand_hit.count;
-}
+static int kb_cand_total(const keyboard_t *kb) { return pydict_candidate_count(&kb->py_hit); }
 
-static size_t kb_cand_text(const keyboard_t *kb, int index, char *out, size_t cap) {
-	if (kb_is_chinese(kb)) {
-		return pydict_candidate(&kb->py_hit, index, out, cap);
-	}
-	return jpdict_candidate(&kb->cand_hit, index, out, cap);
-}
+static size_t kb_cand_text(const keyboard_t *kb, int index, char *out, size_t cap) { return pydict_candidate(&kb->py_hit, index, out, cap); }
 
 // The buttons carry the candidates of the current page; the key at the end
 // turns the page and is there only when there is more than one.
 static void kb_cand_show_page(keyboard_t *kb) {
-	char text[PYDICT_CAND_MAX > JPDICT_CAND_MAX ? PYDICT_CAND_MAX : JPDICT_CAND_MAX];
+	char text[PYDICT_CAND_MAX];
 	int total = kb_cand_total(kb);
 	for (int i = 0; i < KB_CAND_PAGE; i++) {
 		int index = kb->cand_page * KB_CAND_PAGE + i;
@@ -452,45 +308,19 @@ static void kb_cand_refresh(keyboard_t *kb) {
 		kb_cand_hide(kb);
 		return;
 	}
-	if (kana_pending(&kb->kana)[0]) {
-		kb_cand_hide(kb); // a romaji letter still waiting is not a reading yet
-		return;
-	}
-	if (kb_is_chinese(kb)) {
-		pydict_hit_t hit;
-		char reading[PYDICT_READING_BYTES];
-		unsigned chars = 0;
-		if (!pydict_lookup_before(lv_textarea_get_text(kb->field), lv_textarea_get_cursor_pos(kb->field), PYDICT_READING_CHARS, &hit, reading, sizeof(reading), &chars)) {
-			kb_cand_hide(kb);
-			return;
-		}
-		// The same reading as a moment ago (a shift tap passes through here too)
-		// keeps the page the finger turned to.
-		bool same = chars == kb->cand_chars && strcmp(reading, kb->py_reading) == 0;
-		kb->py_hit = hit;
-		kb->cand_chars = chars;
-		snprintf(kb->py_reading, sizeof(kb->py_reading), "%s", reading);
-		if (!same) {
-			kb->cand_page = 0;
-		}
-		kb_cand_show_page(kb);
-		lv_obj_set_hidden(kb->cand_bar, false);
-		return;
-	}
-	jpdict_hit_t hit;
-	char reading[KB_CAND_READING_BYTES];
+	pydict_hit_t hit;
+	char reading[PYDICT_READING_BYTES];
 	unsigned chars = 0;
-	if (!jpdict_lookup_before(lv_textarea_get_text(kb->field), lv_textarea_get_cursor_pos(kb->field), KB_CAND_READING_CHARS, &hit, reading, sizeof(reading), &chars)) {
+	if (!pydict_lookup_before(lv_textarea_get_text(kb->field), lv_textarea_get_cursor_pos(kb->field), PYDICT_READING_CHARS, &hit, reading, sizeof(reading), &chars)) {
 		kb_cand_hide(kb);
 		return;
 	}
-
 	// The same reading as a moment ago (a shift tap passes through here too)
 	// keeps the page the finger turned to.
-	bool same = chars == kb->cand_chars && strcmp(reading, kb->cand_reading) == 0;
-	kb->cand_hit = hit;
+	bool same = chars == kb->cand_chars && strcmp(reading, kb->py_reading) == 0;
+	kb->py_hit = hit;
 	kb->cand_chars = chars;
-	snprintf(kb->cand_reading, sizeof(kb->cand_reading), "%s", reading);
+	snprintf(kb->py_reading, sizeof(kb->py_reading), "%s", reading);
 	if (!same) {
 		kb->cand_page = 0;
 	}
@@ -520,30 +350,21 @@ static bool kb_cand_commit(keyboard_t *kb, int index) {
 	if (!kb || !kb->field || !kb->cand_chars) {
 		return false;
 	}
-	if (kb_is_chinese(kb)) {
-		pydict_hit_t now_hit;
-		char now[PYDICT_READING_BYTES];
-		unsigned now_chars = 0;
-		if (!pydict_lookup_before(lv_textarea_get_text(kb->field), lv_textarea_get_cursor_pos(kb->field), PYDICT_READING_CHARS, &now_hit, now, sizeof(now), &now_chars) || now_chars != kb->cand_chars || strcmp(now, kb->py_reading) != 0) {
-			kb_cand_refresh(kb);
-			return false;
-		}
-	} else {
-		jpdict_hit_t now_hit;
-		char now[KB_CAND_READING_BYTES];
-		unsigned now_chars = 0;
-		if (!jpdict_lookup_before(lv_textarea_get_text(kb->field), lv_textarea_get_cursor_pos(kb->field), KB_CAND_READING_CHARS, &now_hit, now, sizeof(now), &now_chars) || now_chars != kb->cand_chars || strcmp(now, kb->cand_reading) != 0) {
-			kb_cand_refresh(kb);
-			return false;
-		}
+	pydict_hit_t now_hit;
+	char now[PYDICT_READING_BYTES];
+	unsigned now_chars = 0;
+	if (!pydict_lookup_before(lv_textarea_get_text(kb->field), lv_textarea_get_cursor_pos(kb->field), PYDICT_READING_CHARS, &now_hit, now, sizeof(now), &now_chars) || now_chars != kb->cand_chars || strcmp(now, kb->py_reading) != 0) {
+		kb_cand_refresh(kb);
+		return false;
 	}
 
-	char cand[PYDICT_CAND_MAX > JPDICT_CAND_MAX ? PYDICT_CAND_MAX : JPDICT_CAND_MAX];
+	char cand[PYDICT_CAND_MAX];
 	if (kb_cand_text(kb, index, cand, sizeof(cand)) == 0) {
 		return false;
 	}
-	// A kana still cycling on the keypad is finished: tapping the same key again
-	// must start a new one, not cycle the kanji that is about to be put there.
+	// A character still cycling on the keypad is finished: tapping the same key
+	// again must start a new one, not cycle the word that is about to be put
+	// there.
 	kb->t9_last_key = -1;
 	kb->t9_tap = 0;
 	if (kb->t9_timer) {
@@ -577,13 +398,7 @@ static int kb_row_len(const keyboard_t *kb, int row) {
 	if (kb->symbols) {
 		return (int)strlen((kb->symbols2 ? KB_SYM2_ROWS : KB_SYM_ROWS)[row]);
 	}
-	int len = kblayout_row_len(kb->layout, row);
-	// The "-" at the end of the Japanese layout's third row types the long-vowel
-	// mark. In Latin mode it would be a key the English layout does not have.
-	if (kb->layout == KB_LAYOUT_JAPANESE && kb_jp_mode_now(kb) == KB_JP_LATIN && row == 2) {
-		len--;
-	}
-	return len;
+	return kblayout_row_len(kb->layout, row);
 }
 
 static const char *kb_key_text(const keyboard_t *kb, int row, int col) {
@@ -599,25 +414,12 @@ static const char *kb_key_text(const keyboard_t *kb, int row, int col) {
 	return kblayout_letter(kb->layout, row, col, kb->shift);
 }
 
-// What a letter key is labelled with. The "-" of the Japanese layout types the
-// long-vowel mark while romaji is being turned into kana, and says so.
-static const char *kb_key_cap(const keyboard_t *kb, int row, int col) {
-	const char *text = kb_key_text(kb, row, col);
-	if (text[0] == '-' && !text[1] && !kb->shift && kb_romaji_active(kb)) {
-		return "\xe3\x83\xbc"; // the long-vowel mark
-	}
-	return text;
-}
-
 static void kb_refresh_caps(keyboard_t *kb); // just below, once the keys are placed
 
 // One step of a keypad key's cycle, and how many steps it has. The number page
 // is the same everywhere and stays a plain byte table; the letters come from
-// the alphabet in use, which may be Cyrillic and so cannot be indexed by byte.
+// the alphabet in use, which is UTF-8 and so cannot be indexed by byte.
 static int kb_t9_len(const keyboard_t *kb, int key) {
-	if (kb_t9_kana(kb)) {
-		return kana_key_len(key);
-	}
 	if (key < 0 || key >= KB_T9_KEYS) {
 		return 0;
 	}
@@ -626,9 +428,6 @@ static int kb_t9_len(const keyboard_t *kb, int key) {
 }
 
 static const char *kb_t9_step(const keyboard_t *kb, int key, int tap) {
-	if (kb_t9_kana(kb)) {
-		return kana_key_step(key, tap, kb->jp_mode == KB_JP_KATAKANA);
-	}
 	if (kb->t9_numbers) {
 		static char one[2];
 		one[0] = (kb->symbols2 ? KB_T9_NUM2 : KB_T9_NUM)[key][tap];
@@ -644,14 +443,14 @@ static const char *kb_t9_step(const keyboard_t *kb, int key, int tap) {
 // The keys are re-parented rather than rebuilt: a change of layout or a tap on
 // "123" would otherwise destroy and recreate thirty buttons, and destroying a
 // widget while a finger is on it is how a keyboard crashes.
-static void kb_japanese_ensure(keyboard_t *kb); // below, with the keys it builds
+static void kb_ime_ensure(keyboard_t *kb); // below, with the keys it builds
 
 static void kb_apply_layout(keyboard_t *kb) {
 	if (!kb->rows[0]) {
 		return;
 	}
-	if (kb->layout == KB_LAYOUT_JAPANESE || kb->layout == KB_LAYOUT_CHINESE) {
-		kb_japanese_ensure(kb); // the mode key and the candidate strip serve both
+	if (kb->layout == KB_LAYOUT_CHINESE) {
+		kb_ime_ensure(kb); // the mode key and the candidate strip
 	}
 
 	int index = 0;
@@ -674,8 +473,8 @@ static void kb_apply_layout(keyboard_t *kb) {
 
 	// The order inside each row, set key by key. lv_obj_set_parent() leaves a
 	// key that is already in the row it is given where it is, and the keys that
-	// move in go after it: from an alphabet with longer rows (Russian) back to a
-	// shorter one, the letters come out shuffled. Shift opens the bottom row and
+	// move in go after it: from the letter rows to the symbol page and back, the
+	// keys come out shuffled. Shift opens the bottom row and
 	// delete closes it.
 	lv_obj_move_to_index(kb->shift_btn, 0);
 	for (int i = 0; i < index; i++) {
@@ -692,7 +491,7 @@ static void kb_apply_layout(keyboard_t *kb) {
 //
 // A long press offers the other layouts in use. The choice is this keyboard's
 // alone and lasts until it is reset, which every page does when it opens one:
-// a Cyrillic search does not leave the playlist naming field in Cyrillic.
+// a Chinese search does not leave the playlist naming field in Chinese.
 // ---------------------------------------------------------------------------
 
 // One popover is open at a time, so one set of these is enough.
@@ -707,11 +506,9 @@ static void kb_layout_pick(void *user) {
 		return;
 	}
 	keyboard_t *kb = layout_choices[i].kb;
-	kb_kana_flush(kb); // the romaji typed so far belongs to the layout being left
 	kb->layout = layout_choices[i].layout;
-	// Each layout has its own modes; the one just chosen opens in its default
-	// (hiragana for Japanese, pinyin for Chinese).
-	kb->jp_mode = kb_is_chinese(kb) ? KB_CN_DEFAULT_MODE : KB_JP_DEFAULT_MODE;
+	// The layout just chosen opens in its default mode (pinyin for Chinese).
+	kb->ime_mode = KB_CN_DEFAULT_MODE;
 	kb->symbols = false;	 // the letters are the point of the choice
 	kb->symbols2 = false;
 	kb->t9_numbers = false;	 // and the same on the keypad
@@ -725,9 +522,8 @@ static void kb_screen_left_cb(lv_event_t *e) {
 	if (!kb) {
 		return;
 	}
-	kana_reset(&kb->kana); // the field is not in front of anyone any more
 	kb_cand_hide(kb);
-	kb->jp_mode = KB_JP_DEFAULT_MODE;
+	kb->ime_mode = KB_CN_DEFAULT_MODE;
 	if (kb->layout == kblayout_default()) {
 		kb_apply_layout(kb); // the mode key and the third row follow the mode it was put back to
 		return;
@@ -770,29 +566,16 @@ static void kb_layouts_cb(lv_event_t *e) {
 static void kb_refresh_caps(keyboard_t *kb) {
 	kb_show_panel(kb);
 	for (int i = 0; i < kb->key_count; i++) {
-		lv_label_set_text(kb->letter_label[i], kb_key_cap(kb, kb->key_row[i], kb->key_col[i]));
+		lv_label_set_text(kb->letter_label[i], kb_key_text(kb, kb->key_row[i], kb->key_col[i]));
 	}
 	lv_label_set_text(kb->mode_label, kb->symbols ? "abc" : "123");
 
-	// The mode key belongs to the layouts that have an input method: beside
-	// "123" on the QWERTY rows (not on the symbol pages). On the Japanese
-	// layout it steps hiragana / katakana / Latin; on the Chinese one it is the
-	// pinyin / Latin switch.
-	bool japanese = kb->layout == KB_LAYOUT_JAPANESE;
-	bool chinese = kb->layout == KB_LAYOUT_CHINESE;
-	const char *jp_cap = kb->jp_mode == KB_JP_KATAKANA ? "\xe3\x82\xa2" // katakana A
-						 : kb->jp_mode == KB_JP_LATIN  ? "A"
-													   : "\xe3\x81\x82"; // hiragana A
-	if (kb->jp_btn) {
-		lv_obj_set_hidden(kb->jp_btn, (!japanese && !chinese) || kb->symbols || kb_is_password(kb));
-		if (chinese) {
-			lv_label_set_text(kb->jp_label, kb->jp_mode == KB_CN_LATIN ? "\xe8\x8b\xb1" : "\xe4\xb8\xad"); // "English" / "Chinese"
-		} else {
-			lv_label_set_text(kb->jp_label, jp_cap);
-		}
-	}
-	if (kb->kp_jp_label) {
-		lv_label_set_text(kb->kp_jp_label, jp_cap);
+	// The mode key belongs to the layout that has an input method: beside "123"
+	// on the QWERTY rows (not on the symbol pages), and it is the pinyin /
+	// Latin switch.
+	if (kb->ime_btn) {
+		lv_obj_set_hidden(kb->ime_btn, kb->layout != KB_LAYOUT_CHINESE || kb->symbols || kb_is_password(kb));
+		lv_label_set_text(kb->ime_label, kb->ime_mode == KB_CN_LATIN ? "\xe8\x8b\xb1" : "\xe4\xb8\xad"); // "English" / "Chinese"
 	}
 
 	// Shift wears the caps-lock icon while caps lock is on (set by a fast
@@ -832,13 +615,6 @@ static void kb_refresh_caps(keyboard_t *kb) {
 			}
 		}
 		lv_label_set_text(kb->t9_label[i], cap);
-	}
-	// The kana pad's caps: the first kana of each row, hiragana or katakana (tap a
-	// key again for the next kana of its row).
-	for (int i = 0; i < KB_KP_KEYS; i++) {
-		if (kb->kp_label[i] && i != KANA_KEY_MARK) {
-			lv_label_set_text(kb->kp_label[i], kana_key_cap(i, kb->jp_mode == KB_JP_KATAKANA));
-		}
 	}
 	if (kb->t9_mode_label) {
 		lv_label_set_text(kb->t9_mode_label, kb->t9_numbers ? "abc" : "123");
@@ -900,12 +676,8 @@ static void kb_t9_key_cb(lv_event_t *e) {
 		return;
 	}
 	keyboard_t *kb = ref->kb;
-	if (kb->flick_consumed) {
-		kb->flick_consumed = false; // the release was a flick, already written
-		return;
-	}
 	int k = ref->index;
-	if (k < 0 || k >= KB_T9_MAX_KEYS) {
+	if (k < 0 || k >= KB_T9_KEYS) {
 		return;
 	}
 
@@ -993,31 +765,12 @@ static void kb_t9_shift_cb(lv_event_t *e) {
 	kb_shift_press(kb);
 }
 
-// The kana pad's dakuten key: the kana before the caret takes its next form
-// (ka -> ga -> ka, ha -> ba -> pa -> ha, tsu -> small tsu -> dzu -> tsu), the way
-// the * key of a Japanese phone does.
-static void kb_t9_mark_cb(lv_event_t *e) {
-	keyboard_t *kb = lv_event_get_user_data(e);
-	if (!kb || !kb->field) {
-		return;
-	}
-	kb_t9_commit(kb); // the kana being cycled is finished: the mark is for it
-	char prev[8], next[8];
-	if (!kana_prev_char(lv_textarea_get_text(kb->field), lv_textarea_get_cursor_pos(kb->field), prev, sizeof(prev)) || !kana_cycle_mark(prev, next, sizeof(next))) {
-		return;
-	}
-	lv_textarea_delete_char(kb->field);
-	lv_textarea_add_text(kb->field, next);
-	kb_cand_refresh(kb);
-}
-
 // ---------------------------------------------------------------------------
 // keys
 // ---------------------------------------------------------------------------
 
 // Writes one letter and consumes a one-shot shift.
 static void kb_type(keyboard_t *kb, const char *text) {
-	kb_kana_flush(kb); // a capital or an accented letter ends the romaji before it
 	lv_textarea_add_text(kb->field, text);
 	kb_cand_refresh(kb);
 	if (kb->symbols) {
@@ -1045,22 +798,6 @@ static void kb_letter_cb(lv_event_t *e) {
 		return;
 	}
 	const char *text = kb_key_text(kb, kb->key_row[index], kb->key_col[index]);
-
-	// A lower case letter on the Japanese layout is romaji. With shift it is the
-	// Latin capital, as typed, so a word in English can be spelled out.
-	if (kb_romaji_active(kb) && !kb->shift && text[0] && !text[1]) {
-		kb_kana_check_caret(kb);
-		kb->kana_overflow = false;
-		kana_edit_key(&kb->kana, kb->jp_mode == KB_JP_KATAKANA, (unsigned char)text[0], &KB_KANA_SINK, kb);
-		if (kb->kana_overflow) {
-			// A waiting letter that did not fit is not in the field: the next letter
-			// must not take back a character that is.
-			kana_reset(&kb->kana);
-		}
-		kb->kana_cursor = lv_textarea_get_cursor_pos(kb->field);
-		kb_cand_refresh(kb);
-		return;
-	}
 	kb_type(kb, text);
 }
 
@@ -1100,13 +837,6 @@ static void kb_shift_cb(lv_event_t *e) {
 static void kb_delete_cb(lv_event_t *e) {
 	keyboard_t *kb = lv_event_get_user_data(e);
 	if (kb && kb->field) {
-		// A romaji letter still waiting goes first, one at a time.
-		kb_kana_check_caret(kb);
-		if (kana_edit_backspace(&kb->kana, &KB_KANA_SINK, kb)) {
-			kb->kana_cursor = lv_textarea_get_cursor_pos(kb->field);
-			kb_cand_refresh(kb);
-			return;
-		}
 		// A pending T9 character is exactly the one being deleted, so the
 		// cycle resets without consuming shift.
 		kb->t9_last_key = -1;
@@ -1131,7 +861,6 @@ static void kb_mode_cb(lv_event_t *e) {
 		kb->mode_long_pressed = false;
 		return;
 	}
-	kb_kana_flush(kb); // the symbol pages are typed as they are
 	kb->symbols = !kb->symbols;
 	kb->symbols2 = false;
 	kb->shift = false;
@@ -1149,46 +878,32 @@ static void kb_space_cb(lv_event_t *e) {
 		if (kb_is_chinese(kb) && kb_cand_commit(kb, 0)) {
 			return;
 		}
-		kb_kana_flush(kb); // a waiting n becomes its kana before the space
 		lv_textarea_add_text(kb->field, " ");
 		kb_cand_refresh(kb);
 	}
 }
 
-// The mode key: on the Japanese layout hiragana -> katakana -> Latin, on the
-// Chinese one pinyin <-> Latin.
-static void kb_jp_mode_cb(lv_event_t *e) {
+// The mode key: pinyin <-> Latin.
+static void kb_cn_mode_cb(lv_event_t *e) {
 	keyboard_t *kb = lv_event_get_user_data(e);
 	if (!kb) {
 		return;
 	}
-	if (kb->field) {
-		kb_kana_flush(kb); // what was typed is settled in the mode it was typed in
-	}
-	kb_t9_commit(kb);	  // and a kana still cycling on the keypad
+	kb_t9_commit(kb);	  // a character still cycling on the keypad is finished
 	kb->t9_last_key = -1; // a cycle does not carry across a table change
-	if (kb_is_chinese(kb)) {
-		kb->jp_mode = kb->jp_mode == KB_CN_PINYIN ? KB_CN_LATIN : KB_CN_PINYIN;
-		kb_cand_hide(kb);
-		kb_apply_layout(kb);
-		return;
-	}
-	kb->jp_mode = (uint8_t)((kb->jp_mode + 1) % KB_JP_MODE_COUNT);
-	kb_apply_layout(kb); // the third row is one key shorter in Latin mode
+	kb->ime_mode = kb->ime_mode == KB_CN_PINYIN ? KB_CN_LATIN : KB_CN_PINYIN;
+	kb_cand_hide(kb);
+	kb_apply_layout(kb);
 }
 
 // Pressed before the page's own accept handler (registered after it in
-// keyboard_create), so a waiting n is its kana by the time the page reads the
-// field -- and a pinyin reading waiting for a pick becomes its first candidate,
-// so the page searches for the characters the user sees offered, not for the
-// letters under them.
+// keyboard_create), so a pinyin reading waiting for a pick becomes its first
+// candidate: the page searches for the characters the user sees offered, not
+// for the letters under them.
 static void kb_accept_flush_cb(lv_event_t *e) {
 	keyboard_t *kb = lv_event_get_user_data(e);
 	if (kb && kb->field) {
-		if (kb_is_chinese(kb) && kb_cand_commit(kb, 0)) {
-			return;
-		}
-		kb_kana_flush(kb);
+		kb_cand_commit(kb, 0);
 	}
 }
 
@@ -1468,88 +1183,6 @@ static lv_obj_t *kb_key_icon(lv_obj_t *btn, const lv_image_dsc_t *glyph) {
 	return icon;
 }
 
-// Flick on the kana pad. The finger's way across the key is followed while it
-// is down, the bubble above the key shows the kana that letting go would write,
-// and the release writes it. A tap, which does not travel, is left to the T9
-// handler (kb_t9_key_cb), which steps through the row; a flick that has been
-// written tells it to ignore the click that comes after the release.
-static void kb_flick_cb(lv_event_t *e) {
-	key_ref_t *ref = lv_event_get_user_data(e);
-	if (!ref || !ref->kb || ref->index < 0 || ref->index >= KB_KP_KEYS) {
-		return;
-	}
-	keyboard_t *kb = ref->kb;
-	lv_event_code_t code = lv_event_get_code(e);
-
-	lv_point_t point = {0, 0};
-	lv_indev_t *indev = lv_indev_active();
-	if (indev) {
-		lv_indev_get_point(indev, &point);
-	}
-
-	if (code == LV_EVENT_PRESSED) {
-		kb->flick_x = point.x;
-		kb->flick_y = point.y;
-		kb->flick_dir = KANA_DIR_CENTER;
-		kb->flick_consumed = false; // a fresh press, whatever the last one left
-		return;
-	}
-
-	kana_dir_t dir = indev ? kana_flick_dir(point.x - kb->flick_x, point.y - kb->flick_y, KB_FLICK_THRESHOLD) : kb->flick_dir;
-	bool katakana = kb->jp_mode == KB_JP_KATAKANA;
-	const char *kana = kana_flick_step(ref->index, dir, katakana);
-
-	if (code == LV_EVENT_PRESSING) {
-		if (dir != kb->flick_dir) {
-			kb->flick_dir = dir;
-			if (dir != KANA_DIR_CENTER && kana[0] && kb->kp_btn[ref->index]) {
-				kb_preview_show(kb, kb->kp_btn[ref->index], kana);
-			} else {
-				kb_preview_hide(kb);
-			}
-		}
-		return;
-	}
-
-	// LV_EVENT_RELEASED, or LV_EVENT_PRESS_LOST when the finger left the key.
-	kb_preview_hide(kb);
-	if (dir == KANA_DIR_CENTER) {
-		return; // a tap
-	}
-	if (code == LV_EVENT_RELEASED) {
-		kb->flick_consumed = true; // the click that follows is the same gesture
-	}
-	if (kana[0] && kb->field) {
-		kb_t9_commit(kb); // a kana still cycling on the keys is finished
-		lv_textarea_add_text(kb->field, kana);
-		kb_cand_refresh(kb);
-	}
-}
-
-// A key of the kana pad: the first kana of its row on the cap, and the T9
-// handler under it, so tapping again steps through the row; flicking it writes
-// the kana of that direction.
-static lv_obj_t *kb_make_kana_key(keyboard_t *kb, lv_obj_t *row, int width, int k) {
-	kb->t9_refs[k].kb = kb;
-	kb->t9_refs[k].index = k;
-	lv_obj_t *btn = kb_make_key(row, width, kb_t9_key_cb, &kb->t9_refs[k]);
-	kb->kp_btn[k] = btn;
-	lv_obj_add_event_cb(btn, kb_flick_cb, LV_EVENT_PRESSED, &kb->t9_refs[k]);
-	lv_obj_add_event_cb(btn, kb_flick_cb, LV_EVENT_PRESSING, &kb->t9_refs[k]);
-	lv_obj_add_event_cb(btn, kb_flick_cb, LV_EVENT_RELEASED, &kb->t9_refs[k]);
-	lv_obj_add_event_cb(btn, kb_flick_cb, LV_EVENT_PRESS_LOST, &kb->t9_refs[k]);
-	kb->kp_label[k] = lv_label_create(btn);
-	lv_obj_add_style(kb->kp_label[k], &theme_style_text, 0);
-	// The punctuation key is as wide as half a key, and carries two marks.
-	lv_obj_set_style_text_font(kb->kp_label[k], k == 9 ? &font_ui_20 : &font_ui_26, 0);
-	lv_obj_set_style_text_align(kb->kp_label[k], LV_TEXT_ALIGN_CENTER, 0);
-	lv_obj_center(kb->kp_label[k]);
-	if (k == 9) {
-		lv_obj_set_style_translate_x(kb->kp_label[k], KB_PUNCT_SHIFT, 0); // moves the ink, not the layout
-	}
-	return btn;
-}
-
 // Letter keys carry the preview bubble; the control keys (shift, delete, 123,
 // space, accept) do not, exactly like a phone keyboard.
 static void kb_attach_preview(lv_obj_t *btn, key_ref_t *ref) {
@@ -1568,9 +1201,6 @@ static void kb_refresh_theme(void) {
 		if (kb->t9_accept_btn) {
 			lv_obj_set_style_bg_color(kb->t9_accept_btn, theme()->accent, 0);
 		}
-		if (kb->kp_accept_btn) {
-			lv_obj_set_style_bg_color(kb->kp_accept_btn, theme()->accent, 0);
-		}
 		if (kb->tray) {
 			lv_obj_set_style_bg_color(kb->tray, kb_tray_color(), 0);
 			lv_obj_set_style_bg_opa(kb->tray, LV_OPA_COVER, 0);
@@ -1586,120 +1216,25 @@ static void kb_refresh_theme(void) {
 	}
 }
 
-// The Japanese parts of the keyboard, built the first time its layout is Japanese
-// (kb_japanese_ensure): the mode key on the QWERTY rows, the kana pad of the tray
-// and the candidate strip above it. A keyboard that never types Japanese does not
-// carry them.
-static void kb_build_japanese(keyboard_t *kb) {
-	int width = kb->jp_width;
-	int height = kb->jp_height;
-	int row_h = kb->jp_row_h;
-	int key_w = kb->jp_key_w;
+// The input-method parts of the keyboard, built the first time its layout is
+// Chinese (kb_ime_ensure): the mode key on the QWERTY rows and the candidate
+// strip above the tray. A keyboard that never types Chinese does not carry them.
+static void kb_build_ime(keyboard_t *kb) {
+	int width = kb->ime_width;
+	int height = kb->ime_height;
+	int row_h = kb->ime_row_h;
+	int key_w = kb->ime_key_w;
 	lv_obj_t *parent = kb->host;
-	const lv_image_dsc_t *accept_icon = kb->accept_icon;
-	const char *accept_text = kb->accept_text;
-	lv_event_cb_t on_accept = kb->on_accept;
-	void *user = kb->accept_user;
 
-	// The mode key sits right after "123": hiragana / katakana / Latin.
-	kb->jp_btn = kb_make_key(kb->qwerty_row4, key_w + 14, kb_jp_mode_cb, kb);
-	kb->jp_label = kb_key_label(kb->jp_btn);
-	lv_obj_move_to_index(kb->jp_btn, 1);
+	// The mode key sits right after "123": pinyin / Latin.
+	kb->ime_btn = kb_make_key(kb->qwerty_row4, key_w + 14, kb_cn_mode_cb, kb);
+	kb->ime_label = kb_key_label(kb->ime_btn);
+	lv_obj_move_to_index(kb->ime_btn, 1);
 
-	// --- the Japanese kana pad ---
-	// The ten-key layout of a Japanese phone, with the controls inside the grid so
-	// that the kana keys get the room:
-	//
-	//     a     ka    sa    <-
-	//     ta    na    ha    123
-	//     ma    ya    ra    space
-	//   marks   wa   [mode][punct]  search
-	//
-	// (the kana of the rows are the first of each row of the syllabary, the marks key
-	// is the dakuten / handakuten / small-kana key, and the punctuation key holds the
-	// comma, the full stop and a few more). The mode key steps through hiragana,
-	// katakana and Latin; Latin is typed on the QWERTY (kb_show_panel).
-	kb->kpad = lv_obj_create(kb->tray);
-	lv_obj_set_size(kb->kpad, lv_pct(100), lv_pct(100));
-	lv_obj_set_style_bg_opa(kb->kpad, 0, 0);
-	lv_obj_set_style_border_width(kb->kpad, 0, 0);
-	lv_obj_set_style_pad_all(kb->kpad, 0, 0);
-	lv_obj_set_style_pad_gap(kb->kpad, 7, 0);
-	lv_obj_set_scrollable(kb->kpad, false);
-	lv_obj_set_flex_flow(kb->kpad, LV_FLEX_FLOW_COLUMN);
-	lv_obj_set_flex_align(kb->kpad, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-
-	int kp_w = (width - 16 - 3 * 6) / 4;
-	int kp_half = (kp_w - 6) / 2;
-	for (int r = 0; r < 3; r++) {
-		lv_obj_t *prow = kb_make_row(kb->kpad, row_h);
-		for (int c = 0; c < 3; c++) {
-			kb_make_kana_key(kb, prow, kp_w, r * 3 + c);
-		}
-		if (r == 0) {
-			lv_obj_t *del = kb_make_key(prow, kp_w, kb_delete_cb, kb);
-			kb_key_icon(del, &icon_delete);
-			lv_obj_add_event_cb(del, kb_delete_cb, LV_EVENT_LONG_PRESSED_REPEAT, kb);
-		} else if (r == 1) {
-			// Letters <-> numbers, the same key as the T9 panel's; held, it offers the layouts.
-			lv_obj_t *mode = kb_make_key(prow, kp_w, kb_t9_mode_cb, kb);
-			lv_label_set_text(kb_key_label(mode), "123");
-			lv_obj_add_event_cb(mode, kb_layouts_cb, LV_EVENT_LONG_PRESSED, kb);
-		} else {
-			lv_obj_t *space = kb_make_key(prow, kp_w, kb_t9_space_cb, kb);
-			lv_label_set_text(kb_key_label(space), "\xe7\xa9\xba\xe7\x99\xbd"); // the word for "space", as on a Japanese phone
-		}
-	}
-	lv_obj_t *prow4 = kb_make_row(kb->kpad, row_h);
-	// The voiced / half-voiced / small form of the kana before the caret.
-	lv_obj_t *mark = kb_make_key(prow4, kp_w, kb_t9_mark_cb, kb);
-	lv_obj_t *mark_row = lv_obj_create(mark);
-	lv_obj_set_size(mark_row, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-	lv_obj_set_style_bg_opa(mark_row, 0, 0);
-	lv_obj_set_style_border_width(mark_row, 0, 0);
-	lv_obj_set_style_pad_all(mark_row, 0, 0);
-	lv_obj_set_scrollable(mark_row, false);
-	lv_obj_set_clickable(mark_row, false); // the press belongs to the key
-	lv_obj_set_flex_flow(mark_row, LV_FLEX_FLOW_ROW);
-	lv_obj_set_flex_align(mark_row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-	lv_obj_center(mark_row);
-	static const char *const MARK_PARTS[3] = {"\xe3\x82\x9b", "\xe5\xb0\x8f", "\xe3\x82\x9c"}; // voiced mark, "small", half-voiced mark
-	for (int i = 0; i < 3; i++) {
-		lv_obj_t *part = lv_label_create(mark_row);
-		lv_obj_add_style(part, &theme_style_text, 0);
-		lv_obj_set_style_text_font(part, &font_ui_26, 0);
-		lv_label_set_text(part, MARK_PARTS[i]);
-		if (i == 0) {
-			lv_obj_set_style_translate_x(part, KB_MARK_SHIFT_DAKUTEN, 0); // moves the ink, not the layout
-		}
-		if (i == 1) {
-			lv_obj_set_style_pad_left(part, KB_MARK_GAP_BEFORE, 0);
-			lv_obj_set_style_pad_right(part, KB_MARK_GAP_AFTER, 0);
-		}
-	}
-	kb_make_kana_key(kb, prow4, kp_w, 11); // the wa row
-	lv_obj_t *kp_jp = kb_make_key(prow4, kp_half, kb_jp_mode_cb, kb);
-	kb->kp_jp_label = kb_key_label(kp_jp);
-	kb_make_kana_key(kb, prow4, kp_half, 9); // the punctuation
-	kb->kp_accept_btn = kb_make_key(prow4, kp_w, NULL, NULL);
-	lv_obj_add_event_cb(kb->kp_accept_btn, kb_accept_flush_cb, LV_EVENT_CLICKED, kb);
-	if (on_accept) {
-		lv_obj_add_event_cb(kb->kp_accept_btn, on_accept, LV_EVENT_CLICKED, user);
-	}
-	lv_obj_set_style_bg_color(kb->kp_accept_btn, theme()->accent, 0);
-	if (accept_icon) {
-		lv_obj_t *glyph = kb_key_icon(kb->kp_accept_btn, accept_icon);
-		lv_obj_set_style_image_recolor(glyph, lv_color_white(), 0);
-	} else {
-		lv_obj_t *label = kb_key_label(kb->kp_accept_btn);
-		lv_label_set_text(label, tr(accept_text ? accept_text : "ok"));
-		lv_obj_set_style_text_color(label, lv_color_white(), 0);
-	}
-
-	// The kanji candidates: a strip standing on the tray, in the host page like
-	// the bubble so the keys keep their size. The candidates are buttons as wide
-	// as their text, in a row that scrolls sideways when they do not all fit; the
-	// key that turns the page stays at the right end, out of the row.
+	// The character candidates: a strip standing on the tray, in the host page
+	// like the bubble so the keys keep their size. The candidates are buttons as
+	// wide as their text, in a row that scrolls sideways when they do not all
+	// fit; the key that turns the page stays at the right end, out of the row.
 	kb->cand_bar = lv_obj_create(parent);
 	lv_obj_set_size(kb->cand_bar, width, row_h);
 	lv_obj_align(kb->cand_bar, LV_ALIGN_BOTTOM_MID, 0, -height);
@@ -1736,14 +1271,14 @@ static void kb_build_japanese(keyboard_t *kb) {
 		kb->cand_label[i] = kb_key_label(kb->cand_btn[i]);
 	}
 	kb_cand_hide(kb);
-	kb->jp_built = true;
+	kb->ime_built = true;
 }
 
-static void kb_japanese_ensure(keyboard_t *kb) {
-	if (kb->jp_built || !kb->qwerty_row4 || !kb->tray) {
+static void kb_ime_ensure(keyboard_t *kb) {
+	if (kb->ime_built || !kb->qwerty_row4 || !kb->tray) {
 		return;
 	}
-	kb_build_japanese(kb);
+	kb_build_ime(kb);
 }
 
 keyboard_t *keyboard_create(lv_obj_t *parent, int width, int height, lv_obj_t *field,
@@ -1755,13 +1290,9 @@ keyboard_t *keyboard_create(lv_obj_t *parent, int width, int height, lv_obj_t *f
 	}
 	kb->field = field;
 	kb->host = parent;
-	kb->jp_mode = KB_JP_DEFAULT_MODE;
-	kb->jp_width = width;
-	kb->jp_height = height;
-	kb->accept_icon = accept_icon;
-	kb->accept_text = accept_text;
-	kb->on_accept = on_accept;
-	kb->accept_user = user;
+	kb->ime_mode = KB_CN_DEFAULT_MODE;
+	kb->ime_width = width;
+	kb->ime_height = height;
 
 	kb->tray = lv_obj_create(parent);
 	lv_obj_set_size(kb->tray, width, height);
@@ -1778,8 +1309,8 @@ keyboard_t *keyboard_create(lv_obj_t *parent, int width, int height, lv_obj_t *f
 
 	int row_h = (height - 16 - 3 * 7) / 4;
 	int key_w = (width - 16 - 9 * 6) / 10;
-	kb->jp_row_h = row_h;
-	kb->jp_key_w = key_w;
+	kb->ime_row_h = row_h;
+	kb->ime_key_w = key_w;
 	int index = 0;
 
 	// The two panels, stacked inside the tray: QWERTY and T9. Only one stays
@@ -1799,10 +1330,10 @@ keyboard_t *keyboard_create(lv_obj_t *parent, int width, int height, lv_obj_t *f
 	// as the keyboard they belong to, and no two keyboards can share them.
 	//
 	// The keys are made once, as many as the widest alphabet needs, and every
-	// one of them grows to fill its row: a row of twelve Cyrillic keys and a
-	// row of ten Latin ones then come out at the widths their own rows allow,
-	// with nothing to compute. kb_apply_layout() below is what puts each key
-	// into a row and gives it its letter.
+	// one of them grows to fill its row: a row of letters and the row of
+	// symbols then come out at the widths their own rows allow, with nothing to
+	// compute. kb_apply_layout() below is what puts each key into a row and
+	// gives it its letter.
 	kb->rows[0] = kb_make_row(kb->qwerty, row_h);
 	kb->rows[1] = kb_make_row(kb->qwerty, row_h);
 	kb->rows[2] = kb_make_row(kb->qwerty, row_h);
@@ -2012,8 +1543,7 @@ bool keyboard_is_visible(keyboard_t *kb) { return kb && kb->tray && !lv_obj_is_h
 void keyboard_set_field(keyboard_t *kb, lv_obj_t *field) {
 	if (kb) {
 		kb->field = field;
-		kana_reset(&kb->kana); // the waiting letters were in the other field
-		kb_apply_layout(kb);   // a password is typed as Latin: no mode key, no "-" key
+		kb_apply_layout(kb); // a password is typed as Latin: no mode key, no candidates
 	}
 }
 
@@ -2170,8 +1700,7 @@ void keyboard_reset(keyboard_t *kb) {
 	kb->t9_last_key = -1;
 	kb->t9_tap = 0;
 	kb->t9_numbers = false;
-	kana_reset(&kb->kana);
-	kb->jp_mode = KB_JP_DEFAULT_MODE;
+	kb->ime_mode = KB_CN_DEFAULT_MODE;
 	if (kb->t9_timer) {
 		lv_timer_pause(kb->t9_timer);
 	}
@@ -2195,8 +1724,7 @@ void keyboard_refresh_layout(void) {
 			continue;
 		}
 		kb->layout = now;
-		kb->jp_mode = KB_JP_DEFAULT_MODE; // hiragana for Japanese, pinyin for Chinese: both 0
-		kana_reset(&kb->kana);
+		kb->ime_mode = KB_CN_DEFAULT_MODE; // pinyin, when the layout is Chinese
 		kb_apply_layout(kb);
 	}
 }

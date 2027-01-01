@@ -5,7 +5,7 @@
 #include <stddef.h>
 
 // Pinyin to characters and words, with no LVGL and no allocation, so it can be
-// tested on a PC like jpdict.c. The dictionary is pydict_data.c, kept in flash
+// tested on a PC (tools/gen_pydict.py writes it). The dictionary is pydict_data.c, kept in flash
 // as plain const arrays made by tools/gen_pydict.py: nothing is built at
 // start-up and no RAM is used.
 //

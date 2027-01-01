@@ -18,33 +18,20 @@
 // first time round there is nothing saved and the interface language decides:
 // its own layout is the one in use and the rest wait in the other list.
 //
-// The letters are the layouts real keyboards have. English, Italian, Dutch and
-// Polish carry the same ones, as they do on a phone; what differs is German
-// (QWERTZ and the umlauts), Czech (QWERTZ), Spanish (the ñ), French (AZERTY),
-// Brazilian Portuguese (the ç), Norwegian (Æ, Ø and Å), Russian (ЙЦУКЕН),
-// Ukrainian (ЙЦУКЕН with є, і and ї) and Japanese. Accented letters come from
-// holding a key (kblayout_variant), on every layout.
+// There are two layouts: English, the letters of a QWERTY keyboard, and Chinese,
+// which types pinyin on the same Latin rows and picks characters and words from
+// the candidate strip of pydict.c. Accented letters come from holding a key
+// (kblayout_variant).
 
 typedef enum {
 	KB_LAYOUT_ENGLISH = 0,
-	KB_LAYOUT_ITALIAN,
-	KB_LAYOUT_GERMAN,
-	KB_LAYOUT_SPANISH,
-	KB_LAYOUT_FRENCH,
-	KB_LAYOUT_RUSSIAN,
-	KB_LAYOUT_UKRAINIAN,
-	KB_LAYOUT_DUTCH,
-	KB_LAYOUT_POLISH,
-	KB_LAYOUT_PORTUGUESE,
-	KB_LAYOUT_CZECH,
-	KB_LAYOUT_JAPANESE,
-	KB_LAYOUT_NORWEGIAN,
 	KB_LAYOUT_CHINESE,
 	KB_LAYOUT_COUNT,
 } kblayout_t;
 
-// The most letter keys any layout has (Russian and Ukrainian: 12 + 11 + 9).
-#define KB_LAYOUT_MAX_KEYS 32
+// The most letter keys any layout has: the letters of the three QWERTY rows
+// (10 + 9 + 7).
+#define KB_LAYOUT_MAX_KEYS 26
 #define KB_LAYOUT_ROWS 3
 
 // What the settings page calls it. Not a translation tag: a layout is named in
