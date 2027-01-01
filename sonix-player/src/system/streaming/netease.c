@@ -18,7 +18,11 @@
 	"Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 "                   \
 	"Chrome/91.0.4472.164 NeteaseMusicDesktop/2.10.2.200154"
 #define API_TIMEOUT_SECS 25
-#define API_BODY_LIMIT (512u * 1024u)
+#define API_BODY_LIMIT (1536u * 1024u)
+// Songs per API call. The search endpoint answers an empty body when asked for
+// more than a hundred hits at once, and song/detail tops out around two hundred
+// songs and half a megabyte, so the long lists are walked a hundred at a time.
+#define SONG_PAGE 100
 #define SESSION_FILE "netease_session.ini"
 
 // The `header` member of an EAPI login payload is itself JSON, as a string.
@@ -40,8 +44,6 @@ static int login_use_eapi;
 // The phone app passes it back with the confirmation.
 static char login_chain_id[128];
 static char login_sdevice[64];
-// 320 kbps (true) or 128 kbps (false). Set from the settings stored in the
-// config file; a 320 kbps request falls back to 128 kbps per track.
 // True once the account check finds that the plain web API will not take this
 // session but the interface3 EAPI route does; the signed-in calls then go
 // through EAPI as well. Kept per run beside the session.
@@ -625,6 +627,17 @@ static bool parse_song_obj(const json_doc_t *doc, int song, netease_track_t *t) 
 	return true;
 }
 
+// True when a song id is already on the list being built: pages overlap and a
+// playlist can name a song twice.
+static bool song_seen(const netease_track_t *out, int count, long long id) {
+	for (int i = 0; i < count; i++) {
+		if (out[i].id == id) {
+			return true;
+		}
+	}
+	return false;
+}
+
 int netease_search(const char *query, netease_track_t *out, int max) {
 	clear_error();
 	if (!query || !query[0] || !out || max <= 0) {
@@ -639,37 +652,53 @@ int netease_search(const char *query, netease_track_t *out, int max) {
 	if (max > NETEASE_MAX_TRACKS) {
 		max = NETEASE_MAX_TRACKS;
 	}
-	char path[1400];
-	snprintf(path, sizeof(path), "/api/search/get/web?s=%s&type=1&limit=%d&offset=0", encoded, max);
-
-	char *body = NULL;
-	json_doc_t doc;
-	int status = 0;
-	if (!api_get(path, &body, &doc, &status)) {
-		return -1;
-	}
-	int root = json_root(&doc);
-	long code = json_obj_long(&doc, root, "code", 200);
-	if (code != 200) {
-		note_api_message(&doc, root, code);
-		api_done(body, &doc);
-		return -1;
-	}
-
-	int result = json_get(&doc, root, "result");
-	int songs = result >= 0 ? json_get(&doc, result, "songs") : -1;
-	int count = json_len(&doc, songs);
-	if (count > max) {
-		count = max;
-	}
+	// A hundred hits per call: the endpoint answers a larger limit with an
+	// empty body. Pages are walked until the asked-for count is collected or a
+	// page comes back short, and an id already on the list is skipped -- the
+	// remote index does return the same song on neighbouring pages.
 	int written = 0;
-	for (int i = 0; i < count; i++) {
-		if (parse_song_obj(&doc, json_at(&doc, songs, i), &out[written])) {
+	for (int offset = 0; offset < 1000 && written < max; offset += SONG_PAGE) {
+		char path[1400];
+		snprintf(path, sizeof(path), "/api/search/get/web?s=%s&type=1&limit=%d&offset=%d", encoded, SONG_PAGE,
+				 offset);
+
+		char *body = NULL;
+		json_doc_t doc;
+		int status = 0;
+		if (!api_get(path, &body, &doc, &status)) {
+			if (written > 0) {
+				break;
+			}
+			return -1;
+		}
+		int root = json_root(&doc);
+		long code = json_obj_long(&doc, root, "code", 200);
+		if (code != 200) {
+			if (written > 0) {
+				api_done(body, &doc);
+				break;
+			}
+			note_api_message(&doc, root, code);
+			api_done(body, &doc);
+			return -1;
+		}
+		int result = json_get(&doc, root, "result");
+		int songs = result >= 0 ? json_get(&doc, result, "songs") : -1;
+		int count = json_len(&doc, songs);
+		for (int i = 0; i < count && written < max; i++) {
+			if (!parse_song_obj(&doc, json_at(&doc, songs, i), &out[written])) {
+				continue;
+			}
+			if (song_seen(out, written, out[written].id)) {
+				continue;
+			}
 			written++;
 		}
+		api_done(body, &doc);
+		if (count < SONG_PAGE) {
+			break;
+		}
 	}
-
-	api_done(body, &doc);
 	return written;
 }
 
@@ -863,50 +892,88 @@ int netease_chart_songs(long long id, netease_track_t *out, int max) {
 	int ids_count = json_len(&doc, track_ids);
 	int written = 0;
 	if (ids_count > 0) {
-		char path[1600];
-		int used = snprintf(path, sizeof(path), "/api/song/detail?ids=%%5B");
-		for (int i = 0; i < ids_count && written < max && used > 0 && (size_t)used < sizeof(path); i++) {
-			long long song_id = json_obj_llong(&doc, json_at(&doc, track_ids, i), "id", 0);
-			if (song_id <= 0) {
-				continue;
-			}
-			int n = snprintf(path + used, sizeof(path) - (size_t)used, "%s%lld", written ? "," : "", song_id);
-			if (n <= 0 || (size_t)(used + n) >= sizeof(path)) {
-				break;
-			}
-			used += n;
-			written++;
+		// The ids are copied out first: the detail calls that follow reuse the
+		// document, and a five-hundred-song list needs several of them -- one
+		// call carries about two hundred songs at half a megabyte of JSON.
+		if (ids_count > max) {
+			ids_count = max;
 		}
-		if (written == 0 || (size_t)used + 3 >= sizeof(path)) {
+		long long *ids = malloc(sizeof(*ids) * (size_t)ids_count);
+		if (!ids) {
+			set_error("内存不足");
 			api_done(body, &doc);
+			return -1;
+		}
+		int nids = 0;
+		for (int i = 0; i < ids_count; i++) {
+			long long song_id = json_obj_llong(&doc, json_at(&doc, track_ids, i), "id", 0);
+			if (song_id > 0) {
+				ids[nids++] = song_id;
+			}
+		}
+		api_done(body, &doc);
+		body = NULL;
+		if (nids == 0) {
+			free(ids);
 			return 0;
 		}
-		memcpy(path + used, "%5D", 4);
-		api_done(body, &doc);
 
-		body = NULL;
-		if (!api_get(path, &body, &doc, &status)) {
-			return -1;
-		}
-		root = json_root(&doc);
-		code = json_obj_long(&doc, root, "code", 200);
-		if (code != 200) {
-			note_api_message(&doc, root, code);
-			api_done(body, &doc);
-			return -1;
-		}
-		int songs = json_get(&doc, root, "songs");
-		int count = json_len(&doc, songs);
-		if (count > max) {
-			count = max;
-		}
-		written = 0;
-		for (int i = 0; i < count; i++) {
-			if (parse_song_obj(&doc, json_at(&doc, songs, i), &out[written])) {
-				written++;
+		for (int start = 0; start < nids && written < max; start += SONG_PAGE) {
+			int batch = nids - start;
+			if (batch > SONG_PAGE) {
+				batch = SONG_PAGE;
+			}
+			char path[1400];
+			int used = snprintf(path, sizeof(path), "/api/song/detail?ids=%%5B");
+			for (int i = 0; i < batch && used > 0 && (size_t)used < sizeof(path); i++) {
+				int n = snprintf(path + used, sizeof(path) - (size_t)used, "%s%lld", i ? "," : "", ids[start + i]);
+				if (n <= 0 || (size_t)(used + n) >= sizeof(path)) {
+					break;
+				}
+				used += n;
+			}
+			if ((size_t)used + 3 >= sizeof(path)) {
+				break;
+			}
+			memcpy(path + used, "%5D", 4);
+
+			char *page = NULL;
+			json_doc_t pd;
+			int pstatus = 0;
+			if (!api_get(path, &page, &pd, &pstatus)) {
+				if (written > 0) {
+					break;
+				}
+				free(ids);
+				return -1;
+			}
+			int proot = json_root(&pd);
+			long pcode = json_obj_long(&pd, proot, "code", 200);
+			if (pcode != 200) {
+				if (written > 0) {
+					api_done(page, &pd);
+					break;
+				}
+				note_api_message(&pd, proot, pcode);
+				api_done(page, &pd);
+				free(ids);
+				return -1;
+			}
+			int songs = json_get(&pd, proot, "songs");
+			int count = json_len(&pd, songs);
+			for (int i = 0; i < count && written < max; i++) {
+				if (parse_song_obj(&pd, json_at(&pd, songs, i), &out[written])) {
+					written++;
+				}
+			}
+			api_done(page, &pd);
+			if (count < batch) {
+				// A short page means the ids behind it are gone from the
+				// catalogue; asking for them again would only repeat this.
+				break;
 			}
 		}
-		api_done(body, &doc);
+		free(ids);
 		return written;
 	}
 

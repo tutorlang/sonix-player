@@ -16,7 +16,9 @@
 // over from an interrupted download is not mistaken for a complete one.
 
 #define NETEASECACHE_DIR ".local/netease-cache"
-#define NETEASECACHE_MAX_BYTES (512L * 1024L * 1024L)
+// A single track may be this large. Not 2 GiB: a 32-bit long stops just short
+// of it, and a Hi-Res FLAC is tens of megabytes, not hundreds.
+#define NETEASECACHE_MAX_BYTES (1900L * 1024L * 1024L)
 
 void neteasecache_set_root(const char *sd_root);
 // The quality tag (netease_quality_tag()) every cache file name carries from
@@ -57,6 +59,16 @@ long long neteasecache_downloading_id(void);
 bool neteasecache_is_active(long long id);
 void neteasecache_set_network_wanted(bool wanted);
 bool neteasecache_network_wanted(void);
+
+// Bytes the cache holds now: audio, sidecars and markers. 0 when empty or the
+// card is not there.
+long long neteasecache_used_bytes(void);
+
+// The manual clear: removes every cached file that is not being written at
+// this moment and returns how many went, or -1 when the card is not there. A
+// file already complete may go even while it plays -- the open file keeps its
+// bytes until the player closes it.
+int neteasecache_clear(void);
 
 // Removes downloaded tracks and their sidecars (shutdown, update, reset).
 void neteasecache_clear_on_exit(void);

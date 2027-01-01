@@ -7,8 +7,8 @@
 // NetEase Cloud Music (music.163.com), the Chinese service.
 //
 // The API calls are the plain first-party ones the community clients use:
-// /api/search/get/web for search, /api/song/enhance/player/url for a track's
-// address (128 kbps, the default route), /api/song/lyric for lyrics and
+// /api/search/get/web for search, /api/song/enhance/player/url/v1 for a
+// track's address at the chosen quality, /api/song/lyric for lyrics and
 // /api/song/detail for the cover. A session is a MUSIC_U cookie obtained by
 // scanning a QR code; it is kept beside device_config.ini, the same way the
 // Tidal session is, because it is far longer than a config value may be.
@@ -19,18 +19,21 @@
 #define NETEASE_TITLE_MAX 200
 #define NETEASE_NAME_MAX 128
 #define NETEASE_URL_MAX 1536
-#define NETEASE_MAX_TRACKS 100
+#define NETEASE_MAX_TRACKS 500
 #define NETEASE_MAX_CHARTS 70
-#define NETEASE_MAX_PLAYLISTS 50
-#define NETEASE_MAX_LIKED 2000
+#define NETEASE_MAX_PLAYLISTS 200
+#define NETEASE_MAX_LIKED 5000
 #define NETEASE_LOGIN_KEY_MAX 192
+// Cover URLs are a few dozen characters; this is generous for any of them and
+// keeps the per-track struct small enough for a five-hundred-song list.
+#define NETEASE_COVER_MAX 512
 
 typedef struct {
 	long long id; // 64-bit: song ids are above 2^31 today
 	char title[NETEASE_TITLE_MAX];
 	char artist[NETEASE_NAME_MAX];
 	char album[NETEASE_TITLE_MAX];
-	char cover[NETEASE_URL_MAX];
+	char cover[NETEASE_COVER_MAX];
 	int duration; // seconds
 } netease_track_t;
 
@@ -64,7 +67,8 @@ int netease_charts(netease_chart_t *out, int max);
 // The songs of one chart, by the chart's playlist id.
 int netease_chart_songs(long long id, netease_track_t *out, int max);
 
-// The 128 kbps address of a song. `type` receives "mp3" or "flac". False on
+// The address of a song at the chosen quality (see the ladder below). `type`
+// receives "mp3" or "flac". False on
 // error, with the reason in netease_last_error(): no URL, a trial-only clip,
 // or a format this player does not play.
 bool netease_song_url(long long id, char *url, size_t url_size, char *type, size_t type_size);

@@ -1082,12 +1082,72 @@ static void quality_row_cb(lv_event_t *e) {
 	toast_plain(text);
 }
 
+// --- cache ------------------------------------------------------------------
+
+// The used space under .local/netease-cache, and the manual clear. The
+// directory is wiped on shutdown and on a firmware update anyway; this is for
+// the moment before that -- a full card, or the wish to start clean now.
+
+static lv_obj_t *cache_value;
+
+static void format_bytes(long long bytes, char *out, size_t size) {
+	const long long k = 1024;
+	if (bytes >= k * k * k) {
+		snprintf(out, size, "%lld.%lld GB", bytes / (k * k * k), (bytes % (k * k * k)) / (k * k * k / 10));
+	} else if (bytes >= k * k) {
+		snprintf(out, size, "%lld MB", (bytes + k * k / 2) / (k * k));
+	} else if (bytes >= k) {
+		snprintf(out, size, "%lld KB", bytes / k);
+	} else {
+		snprintf(out, size, "%lld B", bytes);
+	}
+}
+
+static void refresh_cache_label(void) {
+	if (cache_value) {
+		char text[32];
+		format_bytes(neteasecache_used_bytes(), text, sizeof(text));
+		lv_label_set_text(cache_value, text);
+	}
+}
+
+static void cache_clear_confirmed(void *user) {
+	(void)user;
+	int removed = neteasecache_clear();
+	refresh_cache_label();
+	if (removed < 0) {
+		toast_error("存储卡不可用");
+		return;
+	}
+	char text[48];
+	if (removed == 0) {
+		snprintf(text, sizeof(text), "缓存已是空的");
+	} else {
+		snprintf(text, sizeof(text), "已清理 %d 个文件", removed);
+	}
+	toast_success(text);
+}
+
+static void cache_row_cb(lv_event_t *e) {
+	(void)e;
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	char used[32];
+	format_bytes(neteasecache_used_bytes(), used, sizeof(used));
+	char title[64];
+	snprintf(title, sizeof(title), "清理缓存（已用 %s）", used);
+	confirm_show(title, "已缓存的歌曲、歌词和封面都会被删除，正在播放的歌曲不受影响。", "清理", cache_clear_confirmed,
+				 NULL);
+}
+
 // Once per run, when the NetEase home first appears: let the token endpoint
 // hand out a fresher credential if it wants to, and confirm the account still
-// exists. A session the server has forgotten is cleared and the account row
-// falls back to 未登录.
+// exists. A session the server has forgotten is kept, and the account row
+// says it could not be confirmed.
 static void home_loaded_cb(lv_event_t *e) {
 	(void)e;
+	refresh_cache_label();
 	if (session_checked || !netease_logged_in()) {
 		return;
 	}
@@ -1311,6 +1371,12 @@ void neteasepage_init(gui_config_t *cfg) {
 		lv_obj_set_style_max_width(quality_value, lv_pct(60), 0);
 		lv_obj_set_height(quality_value, lv_font_get_line_height(&font_ui_24));
 	}
+	settingsrow_add(home, "缓存", &cache_value, cache_row_cb, NULL);
+	if (cache_value) {
+		lv_label_set_long_mode(cache_value, LV_LABEL_LONG_DOT);
+		lv_obj_set_style_max_width(cache_value, lv_pct(60), 0);
+		lv_obj_set_height(cache_value, lv_font_get_line_height(&font_ui_24));
+	}
 	settingsrow_add(home, "网易云账号", &account_value, account_row_cb, NULL);
 	if (account_value) {
 		lv_label_set_long_mode(account_value, LV_LABEL_LONG_DOT);
@@ -1318,6 +1384,7 @@ void neteasepage_init(gui_config_t *cfg) {
 		lv_obj_set_height(account_value, lv_font_get_line_height(&font_ui_24));
 	}
 	refresh_quality_label();
+	refresh_cache_label();
 	update_account_label();
 
 	build_list_page(cfg);

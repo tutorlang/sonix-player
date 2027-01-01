@@ -16,7 +16,7 @@
 #define FETCH_TIMEOUT_SECS 25
 #define FETCH_CHUNK 32768
 #define COVER_LIMIT (4u * 1024u * 1024u)
-#define ACTIVE_MAX 8
+#define ACTIVE_MAX 16
 
 static char cache_dir[512];
 // The quality a song was fetched at, part of its file name: <id>.<tag>.mp3.
@@ -525,6 +525,64 @@ bool neteasecache_start(long long id, const char *url, const char *type, const n
 
 	snprintf(out, size, "%s", final_path);
 	return true;
+}
+
+long long neteasecache_used_bytes(void) {
+	if (!cache_dir[0]) {
+		return 0;
+	}
+	DIR *d = opendir(cache_dir);
+	if (!d) {
+		return 0;
+	}
+	long long total = 0;
+	struct dirent *e;
+	while ((e = readdir(d)) != NULL) {
+		if (e->d_name[0] == '.') {
+			continue;
+		}
+		char path[700];
+		if ((size_t)snprintf(path, sizeof(path), "%s/%s", cache_dir, e->d_name) >= sizeof(path)) {
+			continue;
+		}
+		struct stat st;
+		if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+			total += (long long)st.st_size;
+		}
+	}
+	closedir(d);
+	return total;
+}
+
+int neteasecache_clear(void) {
+	if (!cache_dir[0]) {
+		return -1;
+	}
+	DIR *d = opendir(cache_dir);
+	if (!d) {
+		return -1;
+	}
+	int removed = 0;
+	struct dirent *e;
+	while ((e = readdir(d)) != NULL) {
+		if (e->d_name[0] == '.') {
+			continue;
+		}
+		char path[700];
+		if ((size_t)snprintf(path, sizeof(path), "%s/%s", cache_dir, e->d_name) >= sizeof(path)) {
+			continue;
+		}
+		// A growing file is a track on its way to the player: deleting it
+		// would pull it out from under the decoder, so it stays.
+		if (growfile_is_growing(path)) {
+			continue;
+		}
+		if (remove(path) == 0) {
+			removed++;
+		}
+	}
+	closedir(d);
+	return removed;
 }
 
 void neteasecache_clear_on_exit(void) {
