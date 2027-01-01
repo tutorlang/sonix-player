@@ -40,6 +40,13 @@ static int login_use_eapi;
 // The phone app passes it back with the confirmation.
 static char login_chain_id[128];
 static char login_sdevice[64];
+// 320 kbps (true) or 128 kbps (false). Set from the settings stored in the
+// config file; a 320 kbps request falls back to 128 kbps per track.
+static bool quality_hq;
+// 我喜欢的音乐 ids, loaded on first use for the like toggle.
+static long long liked_ids[NETEASE_MAX_LIKED];
+static int liked_count;
+static bool liked_loaded;
 static __thread char last_error[192];
 
 static void clear_error(void) { last_error[0] = '\0'; }
@@ -134,6 +141,8 @@ void netease_logout(void) {
 	user_id[0] = '\0';
 	display_name[0] = '\0';
 	cookie_jar[0] = '\0';
+	liked_loaded = false;
+	liked_count = 0;
 	char path[600];
 	session_path(path, sizeof(path));
 	if (path[0]) {
@@ -322,6 +331,43 @@ static void api_done(char *body, json_doc_t *doc) {
 	free(body);
 }
 
+// POST a form to a first-party API path; same contract as api_get(). Used by
+// the like toggle, which is the one write the player sends.
+static bool api_post_form(const char *path, const char *form, char **body, json_doc_t *doc, int *status_out) {
+	clear_error();
+	char url[1800];
+	snprintf(url, sizeof(url), "%s%s", API_HOST, path);
+	char headers[1200];
+	build_headers(headers, sizeof(headers));
+
+	http_req_t req = {
+		.method = "POST",
+		.body = form ? form : "",
+		.content_type = "application/x-www-form-urlencoded",
+		.extra_headers = headers,
+		.want_error_body = true,
+		.allow_empty_body = true,
+	};
+	size_t len = 0;
+	int status = 0;
+	if (!http_request(url, &req, body, &len, API_BODY_LIMIT, API_TIMEOUT_SECS, &status)) {
+		const char *why = http_last_error();
+		set_error(why && why[0] ? why : "无法连接网易云");
+		return false;
+	}
+	if (status_out) {
+		*status_out = status;
+	}
+	cookie_jar_add_pairs(http_last_set_cookie());
+	if (!json_parse(*body, doc)) {
+		free(*body);
+		*body = NULL;
+		set_error("网易云返回了无法解析的数据");
+		return false;
+	}
+	return true;
+}
+
 // EAPI: parameters are a hex AES-128-ECB blob of
 //
 //   <api path>-36cd479b6b5-<JSON payload>-36cd479b6b5-<md5 of nobody<path>use<JSON>md5forencrypt>
@@ -375,10 +421,29 @@ static bool eapi_post(const char *api_path, const char *payload, char **body, js
 	}
 	char url[256];
 	snprintf(url, sizeof(url), "%s/eapi%s", EAPI_HOST, api_path);
-	char headers[1700];
-	snprintf(headers, sizeof(headers),
-			 "Cookie: os=pc; appver=; osver=; deviceId=pyncm!%s%s\r\nReferer: https://music.163.com/\r\n",
-			 cookie_jar[0] ? "; " : "", cookie_jar);
+	// The session is kept in music_u/csrf rather than in cookie_jar (the jar
+	// is per run), so EAPI calls made after a restart have to put it back on
+	// the wire here -- otherwise a signed-in account looks anonymous.
+	char cookies[1900];
+	snprintf(cookies, sizeof(cookies), "os=pc; appver=; osver=; deviceId=pyncm!");
+	size_t used = strlen(cookies);
+	if (cookie_jar[0] && used + 2 + strlen(cookie_jar) < sizeof(cookies)) {
+		snprintf(cookies + used, sizeof(cookies) - used, "; %s", cookie_jar);
+	}
+	if (music_u[0] && !pairs_has(cookies, "MUSIC_U")) {
+		used = strlen(cookies);
+		if (used + 10 + strlen(music_u) < sizeof(cookies)) {
+			snprintf(cookies + used, sizeof(cookies) - used, "; MUSIC_U=%s", music_u);
+		}
+	}
+	if (csrf[0] && !pairs_has(cookies, "__csrf")) {
+		used = strlen(cookies);
+		if (used + 9 + strlen(csrf) < sizeof(cookies)) {
+			snprintf(cookies + used, sizeof(cookies) - used, "; __csrf=%s", csrf);
+		}
+	}
+	char headers[2400];
+	snprintf(headers, sizeof(headers), "Cookie: %s\r\nReferer: https://music.163.com/\r\n", cookies);
 	http_req_t req = {
 		.method = "POST",
 		.body = form,
@@ -604,10 +669,13 @@ int netease_recommend(netease_track_t *out, int max) {
 		max = NETEASE_MAX_TRACKS;
 	}
 
-	// Signed in: the account's own daily list.
+	// Signed in: the account's own daily list. The v1 endpoint now answers
+	// with an empty "recommend" array even when signed in (so the page used to
+	// fall through to the public picks and never looked personal); current
+	// clients call v3, which returns data.dailySongs.
 	if (netease_logged_in()) {
 		char path[256];
-		snprintf(path, sizeof(path), "/api/v1/discovery/recommend/songs?timestamp=%lld",
+		snprintf(path, sizeof(path), "/api/v3/discovery/recommend/songs?timestamp=%lld",
 				 (long long)time(NULL) * 1000LL);
 		char *body = NULL;
 		json_doc_t doc;
@@ -617,15 +685,17 @@ int netease_recommend(netease_track_t *out, int max) {
 			long code = json_obj_long(&doc, root, "code", 200);
 			int songs = -1;
 			if (code == 200) {
-				songs = json_get(&doc, root, "recommend");
+				int data = json_get(&doc, root, "data");
+				if (data >= 0) {
+					songs = json_get(&doc, data, "dailySongs");
+				}
 				if (json_len(&doc, songs) == 0) {
-					int data = json_get(&doc, root, "data");
-					if (data >= 0) {
-						songs = json_get(&doc, data, "dailySongs");
-					}
+					songs = json_get(&doc, root, "recommend");
 				}
 			}
 			int count = json_len(&doc, songs);
+			fprintf(stderr, "netease: daily recommend signed in: http=%d code=%ld songs=%d\n", status, code,
+					count);
 			if (count > max) {
 				count = max;
 			}
@@ -639,6 +709,8 @@ int netease_recommend(netease_track_t *out, int max) {
 			if (written > 0) {
 				return written;
 			}
+		} else {
+			fprintf(stderr, "netease: daily recommend signed in failed: %s\n", netease_last_error());
 		}
 	}
 
@@ -829,6 +901,193 @@ int netease_chart_songs(long long id, netease_track_t *out, int max) {
 	return written;
 }
 
+// --- the signed-in account's own collections ---------------------------------
+
+int netease_user_playlists(netease_playlist_t *out, int max) {
+	clear_error();
+	if (!netease_logged_in()) {
+		set_error("请先登录网易云");
+		return -1;
+	}
+	if (!user_id[0]) {
+		set_error("无法读取网易云账号，请重新登录");
+		return -1;
+	}
+	if (!out || max <= 0) {
+		set_error("歌单参数无效");
+		return -1;
+	}
+	if (max > NETEASE_MAX_PLAYLISTS) {
+		max = NETEASE_MAX_PLAYLISTS;
+	}
+	char path[256];
+	snprintf(path, sizeof(path), "/api/user/playlist?uid=%s&limit=%d&offset=0", user_id, max);
+	char *body = NULL;
+	json_doc_t doc;
+	int status = 0;
+	if (!api_get(path, &body, &doc, &status)) {
+		return -1;
+	}
+	int root = json_root(&doc);
+	long code = json_obj_long(&doc, root, "code", 200);
+	if (code != 200) {
+		note_api_message(&doc, root, code);
+		api_done(body, &doc);
+		return -1;
+	}
+	int list = json_get(&doc, root, "playlist");
+	int count = json_len(&doc, list);
+	int written = 0;
+	for (int i = 0; i < count && written < max; i++) {
+		int item = json_at(&doc, list, i);
+		long long id = json_obj_llong(&doc, item, "id", 0);
+		char name[96] = "";
+		if (id <= 0 || !json_obj_str(&doc, item, "name", name, sizeof(name)) || !name[0]) {
+			continue;
+		}
+		netease_playlist_t *p = &out[written];
+		memset(p, 0, sizeof(*p));
+		p->id = id;
+		snprintf(p->name, sizeof(p->name), "%s", name);
+		p->track_count = (int)json_obj_long(&doc, item, "trackCount", 0);
+		p->special = (int)json_obj_long(&doc, item, "specialType", 0);
+		written++;
+	}
+	api_done(body, &doc);
+	fprintf(stderr, "netease: playlists uid=%s -> %d\n", user_id, written);
+	return written;
+}
+
+int netease_liked_songs(netease_track_t *out, int max) {
+	clear_error();
+	if (!netease_logged_in()) {
+		set_error("请先登录网易云");
+		return -1;
+	}
+	// 我喜欢的音乐 is the account's special playlist (specialType 5).
+	netease_playlist_t *lists = malloc(sizeof(*lists) * NETEASE_MAX_PLAYLISTS);
+	if (!lists) {
+		set_error("内存不足");
+		return -1;
+	}
+	int n = netease_user_playlists(lists, NETEASE_MAX_PLAYLISTS);
+	long long liked = 0;
+	for (int i = 0; i < n; i++) {
+		if (lists[i].special == 5) {
+			liked = lists[i].id;
+			break;
+		}
+	}
+	for (int i = 0; liked <= 0 && i < n; i++) {
+		if (strstr(lists[i].name, "我喜欢的音乐")) {
+			liked = lists[i].id;
+		}
+	}
+	free(lists);
+	if (liked <= 0) {
+		if (n < 0) {
+			return -1; // the reason is already in last_error
+		}
+		set_error("没有找到我喜欢的音乐");
+		return -1;
+	}
+	return netease_chart_songs(liked, out, max);
+}
+
+int netease_playlist_songs(long long id, netease_track_t *out, int max) {
+	return netease_chart_songs(id, out, max);
+}
+
+// Loads the ids of 我喜欢的音乐 into liked_ids. False (leaving the list empty)
+// when the server will not say; the toggle then treats the song as not liked.
+static bool load_liked_ids(void) {
+	liked_loaded = false;
+	liked_count = 0;
+	if (!netease_logged_in() || !user_id[0]) {
+		return false;
+	}
+	char path[256];
+	snprintf(path, sizeof(path), "/api/song/like/get?uid=%s&csrf_token=%s", user_id, csrf);
+	char *body = NULL;
+	json_doc_t doc;
+	int status = 0;
+	if (!api_get(path, &body, &doc, &status)) {
+		return false;
+	}
+	int root = json_root(&doc);
+	long code = json_obj_long(&doc, root, "code", 0);
+	int ids = json_get(&doc, root, "ids");
+	int count = json_len(&doc, ids);
+	if (code != 200) {
+		note_api_message(&doc, root, code);
+		api_done(body, &doc);
+		return false;
+	}
+	for (int i = 0; i < count && liked_count < NETEASE_MAX_LIKED; i++) {
+		long long id = json_llong(&doc, json_at(&doc, ids, i), 0);
+		if (id > 0) {
+			liked_ids[liked_count++] = id;
+		}
+	}
+	liked_loaded = true;
+	api_done(body, &doc);
+	fprintf(stderr, "netease: liked ids loaded: %d\n", liked_count);
+	return true;
+}
+
+int netease_toggle_like(long long id) {
+	clear_error();
+	if (!netease_logged_in()) {
+		set_error("请先登录网易云");
+		return -1;
+	}
+	if (id <= 0) {
+		set_error("无效的歌曲");
+		return -1;
+	}
+	if (!liked_loaded) {
+		load_liked_ids();
+	}
+	bool liked = false;
+	for (int i = 0; i < liked_count; i++) {
+		if (liked_ids[i] == id) {
+			liked = true;
+			break;
+		}
+	}
+	bool target = !liked;
+	char form[256];
+	snprintf(form, sizeof(form), "trackId=%lld&like=%s&csrf_token=%s", id, target ? "true" : "false", csrf);
+	char *body = NULL;
+	json_doc_t doc;
+	int status = 0;
+	if (!api_post_form("/api/song/like", form, &body, &doc, &status)) {
+		return -1;
+	}
+	int root = json_root(&doc);
+	long code = json_obj_long(&doc, root, "code", 0);
+	if (code != 200) {
+		note_api_message(&doc, root, code);
+		api_done(body, &doc);
+		return -1;
+	}
+	api_done(body, &doc);
+	if (target) {
+		if (liked_count < NETEASE_MAX_LIKED) {
+			liked_ids[liked_count++] = id;
+		}
+	} else {
+		for (int i = 0; i < liked_count; i++) {
+			if (liked_ids[i] == id) {
+				liked_ids[i] = liked_ids[--liked_count];
+				break;
+			}
+		}
+	}
+	fprintf(stderr, "netease: like %lld -> %s\n", id, target ? "liked" : "not liked");
+	return target ? 1 : 0;
+}
+
 static void upgrade_audio_scheme(const char *url, char *out, size_t size) {
 	if (strncmp(url, "http://", 7) == 0 && strstr(url, ".music.126.net")) {
 		snprintf(out, size, "https://%s", url + 7);
@@ -837,14 +1096,14 @@ static void upgrade_audio_scheme(const char *url, char *out, size_t size) {
 	}
 }
 
-bool netease_song_url(long long id, char *url, size_t url_size, char *type, size_t type_size) {
+static bool song_url_at(long long id, long br, char *url, size_t url_size, char *type, size_t type_size) {
 	clear_error();
 	if (id <= 0 || !url || url_size == 0) {
 		set_error("无效的歌曲");
 		return false;
 	}
 	char path[256];
-	snprintf(path, sizeof(path), "/api/song/enhance/player/url?ids=%%5B%lld%%5D&br=128000", id);
+	snprintf(path, sizeof(path), "/api/song/enhance/player/url?ids=%%5B%lld%%5D&br=%ld", id, br);
 
 	char *body = NULL;
 	json_doc_t doc;
@@ -896,6 +1155,32 @@ bool netease_song_url(long long id, char *url, size_t url_size, char *type, size
 	}
 	api_done(body, &doc);
 	return true;
+}
+
+void netease_set_quality(bool hq) { quality_hq = hq; }
+bool netease_quality_hq(void) { return quality_hq; }
+
+bool netease_song_url(long long id, char *url, size_t url_size, char *type, size_t type_size) {
+	clear_error();
+	if (id <= 0 || !url || url_size == 0) {
+		set_error("无效的歌曲");
+		return false;
+	}
+	long br = quality_hq ? 320000 : 128000;
+	if (song_url_at(id, br, url, url_size, type, type_size)) {
+		return true;
+	}
+	if (br == 128000) {
+		return false;
+	}
+	// 320 kbps is a request, not a promise: tracks the server only has at a
+	// lower bitrate come back without a URL, and then 128 kbps is tried.
+	fprintf(stderr, "netease: no %ld bps source for %lld (%s), trying 128000\n", br, id, netease_last_error());
+	url[0] = '\0';
+	if (type && type_size) {
+		type[0] = '\0';
+	}
+	return song_url_at(id, 128000, url, url_size, type, type_size);
 }
 
 bool netease_song_cover(long long id, char *out, size_t size) {
@@ -998,6 +1283,24 @@ bool netease_login_begin(char *key, size_t key_size) {
 	return true;
 }
 
+// Clears the session in memory and on the card, leaving `why` as the error.
+static void drop_session(const char *why) {
+	music_u[0] = '\0';
+	csrf[0] = '\0';
+	user_id[0] = '\0';
+	display_name[0] = '\0';
+	cookie_jar[0] = '\0';
+	liked_loaded = false;
+	liked_count = 0;
+	char path[600];
+	session_path(path, sizeof(path));
+	if (path[0]) {
+		remove(path);
+	}
+	set_error(why);
+	fprintf(stderr, "netease: session dropped (%s)\n", why ? why : "");
+}
+
 bool netease_refresh_profile(void) {
 	char *body = NULL;
 	json_doc_t doc;
@@ -1007,18 +1310,24 @@ bool netease_refresh_profile(void) {
 	}
 	int root = json_root(&doc);
 	long code = json_obj_long(&doc, root, "code", 200);
-	int profile = json_get(&doc, root, "profile");
-	if (code != 200 || profile < 0) {
-		set_error("网易云未登录");
+	if (code != 200) {
+		note_api_message(&doc, root, code);
 		api_done(body, &doc);
 		return false;
 	}
-	long long uid = json_obj_llong(&doc, profile, "userId", 0);
+	// The account endpoint answers code 200 with profile:null when the cookie
+	// is no longer a session -- that is an expired login, not a network
+	// problem, and the saved session has to go or every later request keeps
+	// pretending to be signed in.
+	int profile = json_get(&doc, root, "profile");
+	long long uid = profile >= 0 ? json_obj_llong(&doc, profile, "userId", 0) : 0;
 	char name[128] = "";
-	json_obj_str(&doc, profile, "nickname", name, sizeof(name));
-	if (uid <= 0 || !name[0]) {
-		set_error("无法读取网易云账号");
+	if (uid > 0) {
+		json_obj_str(&doc, profile, "nickname", name, sizeof(name));
+	}
+	if (uid <= 0) {
 		api_done(body, &doc);
+		drop_session("登录已过期，请重新扫码");
 		return false;
 	}
 	snprintf(user_id, sizeof(user_id), "%lld", uid);
@@ -1026,6 +1335,63 @@ bool netease_refresh_profile(void) {
 	save_session();
 	api_done(body, &doc);
 	return true;
+}
+
+bool netease_session_check(void) {
+	clear_error();
+	if (!netease_logged_in()) {
+		set_error("请先登录网易云");
+		return false;
+	}
+	// Best-effort renewal first: ask the token endpoint for a fresher
+	// credential. Any failure here is only logged -- whether the session still
+	// counts is decided by the account request at the end.
+	char *body = NULL;
+	json_doc_t doc;
+	int status = 0;
+	if (eapi_post("/api/login/token/refresh", "{}", &body, &doc, &status)) {
+		int root = json_root(&doc);
+		long code = json_obj_long(&doc, root, "code", 0);
+		char fresh_music[sizeof(music_u)] = "";
+		char fresh_csrf[sizeof(csrf)] = "";
+		if (code == 200) {
+			char jar[1536];
+			snprintf(jar, sizeof(jar), "%s", http_last_set_cookie());
+			const char *rt = http_last_refresh_token();
+			if (!cookie_value(jar, "MUSIC_U", fresh_music, sizeof(fresh_music)) && rt && rt[0] &&
+				strlen(rt) < sizeof(fresh_music)) {
+				snprintf(fresh_music, sizeof(fresh_music), "%s", rt);
+			}
+			cookie_value(jar, "__csrf", fresh_csrf, sizeof(fresh_csrf));
+			if (!fresh_music[0]) {
+				char json_cookie[1536] = "";
+				if (json_obj_str(&doc, root, "cookie", json_cookie, sizeof(json_cookie))) {
+					cookie_value(json_cookie, "MUSIC_U", fresh_music, sizeof(fresh_music));
+					cookie_value(json_cookie, "__csrf", fresh_csrf, sizeof(fresh_csrf));
+				}
+			}
+		}
+		fprintf(stderr, "netease: token refresh code=%ld new credential=%s\n", code,
+				fresh_music[0] ? "yes" : "no");
+		api_done(body, &doc);
+		if (fresh_music[0] && strcmp(fresh_music, music_u) != 0) {
+			snprintf(music_u, sizeof(music_u), "%s", fresh_music);
+			csrf[0] = '\0';
+			if (fresh_csrf[0]) {
+				snprintf(csrf, sizeof(csrf), "%s", fresh_csrf);
+			}
+			// The jar still carries the token this one replaces; start it over
+			// so no request keeps sending the old one.
+			cookie_jar[0] = '\0';
+			cookie_jar_add_pair("MUSIC_U", music_u);
+			cookie_jar_add_pair("__csrf", csrf);
+			save_session();
+		}
+	} else {
+		fprintf(stderr, "netease: token refresh failed: %s\n", netease_last_error());
+		clear_error();
+	}
+	return netease_refresh_profile();
 }
 
 netease_login_state_t netease_login_poll(const char *key) {
@@ -1122,6 +1488,8 @@ netease_login_state_t netease_login_poll(const char *key) {
 	}
 	snprintf(music_u, sizeof(music_u), "%s", found_music);
 	snprintf(csrf, sizeof(csrf), "%s", found_csrf);
+	liked_loaded = false;
+	liked_count = 0;
 	cookie_jar_add_pair("MUSIC_U", music_u);
 	cookie_jar_add_pair("__csrf", csrf);
 	save_session();

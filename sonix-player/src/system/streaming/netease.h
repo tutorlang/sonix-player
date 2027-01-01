@@ -21,6 +21,8 @@
 #define NETEASE_URL_MAX 1536
 #define NETEASE_MAX_TRACKS 100
 #define NETEASE_MAX_CHARTS 70
+#define NETEASE_MAX_PLAYLISTS 50
+#define NETEASE_MAX_LIKED 2000
 #define NETEASE_LOGIN_KEY_MAX 192
 
 typedef struct {
@@ -91,8 +93,42 @@ typedef enum {
 
 netease_login_state_t netease_login_poll(const char *key);
 
-// Refreshes the nickname and user id from the signed-in account. Cosmetic:
-// failure leaves the session untouched.
+// Refreshes the nickname and user id from the signed-in account. Failure
+// leaves the session untouched, except when the server answers with no
+// account at all: that session is expired, so it is cleared and the error
+// says to scan again.
 bool netease_refresh_profile(void);
+
+// Re-checks the saved session: first asks the token endpoint for a fresher
+// credential (best effort, silently ignored when the endpoint says no), then
+// refreshes the profile. Returns true while the session is usable; a session
+// the server no longer recognises is cleared.
+bool netease_session_check(void);
+
+// 128 kbps is the default; true asks for 320 kbps and falls back to 128 kbps
+// for tracks the server has no high-bitrate URL for.
+void netease_set_quality(bool hq);
+bool netease_quality_hq(void);
+
+typedef struct {
+	long long id;
+	char name[96];
+	int track_count;
+	int special; // playlist specialType; 5 is 我喜欢的音乐
+} netease_playlist_t;
+
+// The songs in 我喜欢的音乐 (up to NETEASE_MAX_TRACKS, newest first as the
+// server lists them). Needs a signed-in session; -1 with the reason set.
+int netease_liked_songs(netease_track_t *out, int max);
+
+// The account's own and subscribed playlists. Needs a signed-in session.
+int netease_user_playlists(netease_playlist_t *out, int max);
+
+// Any playlist's songs (shared with the charts: a chart is a playlist).
+int netease_playlist_songs(long long id, netease_track_t *out, int max);
+
+// Adds or removes a song from 我喜欢的音乐. Returns 1 when the song is liked
+// afterwards, 0 when it was un-liked, -1 on error.
+int netease_toggle_like(long long id);
 
 #endif /* NETEASE_H */

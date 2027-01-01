@@ -14,6 +14,7 @@
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/theme.h"
 #include "src/gui/shell/toast.h"
+#include "src/system/core/config.h"
 #include "src/system/core/utils.h"
 #include "src/system/device/power.h"
 #include "src/system/decode/growfile.h"
@@ -46,6 +47,7 @@
 lv_obj_t *netease_screen;
 
 static lv_obj_t *account_value;
+static lv_obj_t *quality_value;
 static lv_obj_t *search_screen;
 static lv_obj_t *search_field;
 static keyboard_t *search_keyboard;
@@ -56,6 +58,9 @@ static lv_obj_t *list_title;
 static lv_obj_t *charts_screen;
 static lv_obj_t *charts_container;
 static lv_obj_t *charts_empty;
+static lv_obj_t *playlists_screen;
+static lv_obj_t *playlists_container;
+static lv_obj_t *playlists_empty;
 static lv_obj_t *login_screen;
 static lv_obj_t *login_qr;
 static lv_obj_t *login_message;
@@ -66,6 +71,8 @@ static netease_track_t list_tracks[NETEASE_MAX_TRACKS];
 static int list_count;
 static netease_chart_t chart_list[NETEASE_MAX_CHARTS];
 static int chart_count;
+static netease_playlist_t playlist_list[NETEASE_MAX_PLAYLISTS];
+static int playlist_count;
 
 typedef enum {
 	JOB_SEARCH = 0,
@@ -78,6 +85,11 @@ typedef enum {
 	JOB_LOGIN_BEGIN,
 	JOB_LOGIN_POLL,
 	JOB_PROFILE,
+	JOB_SESSION,
+	JOB_LIKED,
+	JOB_PLAYLISTS,
+	JOB_PLAYLIST_SONGS,
+	JOB_LIKE,
 } job_kind_t;
 
 typedef struct {
@@ -87,6 +99,7 @@ typedef struct {
 	long long id;
 	long long chart_id;
 	char chart_name[96];
+	char title[96];
 	netease_track_t track;
 	int queue_index;
 	char key[NETEASE_LOGIN_KEY_MAX];
@@ -98,8 +111,10 @@ typedef struct {
 	char error[192];
 	netease_track_t tracks[NETEASE_MAX_TRACKS];
 	netease_chart_t charts[NETEASE_MAX_CHARTS];
+	netease_playlist_t playlists[NETEASE_MAX_PLAYLISTS];
 	int count;
 	int chart_count;
+	int playlist_count;
 	char title[96];
 	int queue_index;
 	char key[NETEASE_LOGIN_KEY_MAX];
@@ -225,6 +240,44 @@ static void *worker_main(void *arg) {
 			break;
 		case JOB_PROFILE:
 			res->count = netease_refresh_profile() ? 1 : 0;
+			if (res->count == 0) {
+				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
+			}
+			break;
+		case JOB_SESSION:
+			res->count = netease_session_check() ? 1 : 0;
+			if (res->count == 0) {
+				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
+			}
+			break;
+		case JOB_LIKED:
+			res->count = netease_liked_songs(res->tracks, NETEASE_MAX_TRACKS);
+			if (res->count < 0) {
+				res->count = 0;
+				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
+			}
+			break;
+		case JOB_PLAYLISTS:
+			res->playlist_count = netease_user_playlists(res->playlists, NETEASE_MAX_PLAYLISTS);
+			if (res->playlist_count < 0) {
+				res->playlist_count = 0;
+				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
+			}
+			break;
+		case JOB_PLAYLIST_SONGS:
+			res->count = netease_playlist_songs(job.id, res->tracks, NETEASE_MAX_TRACKS);
+			snprintf(res->title, sizeof(res->title), "%s", job.title);
+			if (res->count < 0) {
+				res->count = 0;
+				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
+			}
+			break;
+		case JOB_LIKE:
+			res->count = netease_toggle_like(job.id);
+			snprintf(res->title, sizeof(res->title), "%s", job.title);
+			if (res->count < 0) {
+				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
+			}
 			break;
 		}
 
@@ -294,6 +347,7 @@ static void update_account_label(void) {
 }
 
 static void row_clicked_cb(lv_event_t *e);
+static void row_long_pressed_cb(lv_event_t *e);
 
 static void make_row(int index) {
 	const netease_track_t *t = &list_tracks[index];
@@ -311,6 +365,7 @@ static void make_row(int index) {
 	lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
 	lv_obj_set_event_bubble(row, true);
 	lv_obj_add_event_cb(row, row_clicked_cb, LV_EVENT_CLICKED, (void *)(intptr_t)index);
+	lv_obj_add_event_cb(row, row_long_pressed_cb, LV_EVENT_LONG_PRESSED, (void *)(intptr_t)index);
 
 	lv_obj_t *title = lv_label_create(row);
 	lv_label_set_text(title, t->title);
@@ -364,6 +419,8 @@ static void show_track_result(const result_t *res, const char *title, const char
 static bool play_pending;
 static unsigned list_serial;
 static unsigned charts_serial;
+static unsigned playlists_serial;
+static bool session_checked;
 
 // The list the current playback queue was built from. Kept beside the queue
 // itself so a track reached later can be looked up by its cache path and
@@ -445,6 +502,86 @@ static void chart_row_clicked_cb(lv_event_t *e) {
 	snprintf(job.chart_name, sizeof(job.chart_name), "%s", chart_list[index].name);
 	list_serial = submit_job(&job);
 	toast_busy("正在加载榜单…");
+}
+
+// --- the account's playlists -------------------------------------------------
+
+static void playlist_row_clicked_cb(lv_event_t *e) {
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	int index = (int)(intptr_t)lv_event_get_user_data(e);
+	if (index < 0 || index >= playlist_count) {
+		return;
+	}
+	job_t job = {0};
+	job.kind = JOB_PLAYLIST_SONGS;
+	job.id = playlist_list[index].id;
+	snprintf(job.title, sizeof(job.title), "%s", playlist_list[index].name);
+	list_serial = submit_job(&job);
+	toast_busy("正在加载歌单…");
+}
+
+static void make_playlist_row(int index) {
+	const netease_playlist_t *p = &playlist_list[index];
+	lv_obj_t *row = lv_btn_create(playlists_container);
+	lv_obj_set_size(row, lv_pct(100), 88);
+	lv_obj_add_style(row, &theme_style_card, 0);
+	lv_obj_add_style(row, &theme_style_card_pressed, LV_STATE_PRESSED);
+	lv_obj_set_style_radius(row, 12, 0);
+	lv_obj_set_style_border_width(row, 0, 0);
+	lv_obj_set_style_shadow_width(row, 0, 0);
+	lv_obj_set_style_pad_hor(row, 16, 0);
+	lv_obj_set_style_pad_ver(row, 0, 0);
+	lv_obj_set_scrollable(row, false);
+	lv_obj_set_flex_flow(row, LV_FLEX_FLOW_COLUMN);
+	lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+	lv_obj_set_event_bubble(row, true);
+	lv_obj_add_event_cb(row, playlist_row_clicked_cb, LV_EVENT_CLICKED, (void *)(intptr_t)index);
+
+	lv_obj_t *title = lv_label_create(row);
+	lv_label_set_text(title, p->name);
+	lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
+	lv_obj_set_width(title, lv_pct(100));
+	lv_obj_set_height(title, lv_font_get_line_height(&font_ui_22));
+	lv_obj_add_style(title, &theme_style_text, 0);
+	lv_obj_set_style_text_font(title, &font_ui_22, 0);
+
+	if (p->track_count > 0) {
+		char detail[32];
+		snprintf(detail, sizeof(detail), "%d 首", p->track_count);
+		lv_obj_t *sub = lv_label_create(row);
+		lv_label_set_text(sub, detail);
+		lv_label_set_long_mode(sub, LV_LABEL_LONG_DOT);
+		lv_obj_set_width(sub, lv_pct(100));
+		lv_obj_set_height(sub, lv_font_get_line_height(&font_ui_18));
+		lv_obj_add_style(sub, &theme_style_text_dim, 0);
+		lv_obj_set_style_text_font(sub, &font_ui_18, 0);
+	}
+}
+
+static void fill_playlist_list(void) {
+	lv_obj_clean(playlists_container);
+	for (int i = 0; i < playlist_count; i++) {
+		make_playlist_row(i);
+	}
+	lv_obj_set_hidden(playlists_empty, playlist_count != 0);
+}
+
+static void build_playlists_page(gui_config_t *cfg) {
+	playlists_screen = lv_obj_create(NULL);
+	lv_obj_add_style(playlists_screen, &theme_style_screen, 0);
+	playlists_container = settingsrow_page(playlists_screen, cfg, "我的歌单");
+
+	playlists_empty = lv_label_create(playlists_screen);
+	lv_label_set_text(playlists_empty, "还没有歌单");
+	lv_obj_set_style_text_align(playlists_empty, LV_TEXT_ALIGN_CENTER, 0);
+	lv_obj_add_style(playlists_empty, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(playlists_empty, &font_ui_24, 0);
+	lv_obj_align(playlists_empty, LV_ALIGN_TOP_MID, 0, settingsrow_content_top(cfg) + 100);
+	lv_obj_set_hidden(playlists_empty, true);
+
+	switcher_attach_back_gesture(playlists_screen);
 }
 
 // Asks the worker to fetch the track at `index` ahead of time, unless it is
@@ -540,11 +677,42 @@ static void play_index(int index) {
 	toast_busy("正在加载歌曲…");
 }
 
+// Tick of the last long press on a track row. A long press is followed by a
+// release that LVGL may report as a click; that click must not also start
+// playback.
+static uint32_t long_press_tick;
+
 static void row_clicked_cb(lv_event_t *e) {
 	if (switcher_back_drag_active()) {
 		return;
 	}
+	if (long_press_tick && lv_tick_elaps(long_press_tick) < 800) {
+		return;
+	}
 	play_index((int)(intptr_t)lv_event_get_user_data(e));
+}
+
+// Long press on a track: like it, or take the like back. Whether the song is
+// already liked comes from the list the server gives at the first toggle.
+static void row_long_pressed_cb(lv_event_t *e) {
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	int index = (int)(intptr_t)lv_event_get_user_data(e);
+	if (index < 0 || index >= list_count) {
+		return;
+	}
+	long_press_tick = lv_tick_get();
+	if (!netease_logged_in()) {
+		toast_error("请先登录网易云");
+		return;
+	}
+	job_t job = {0};
+	job.kind = JOB_LIKE;
+	job.id = list_tracks[index].id;
+	snprintf(job.title, sizeof(job.title), "%s", list_tracks[index].title);
+	submit_job(&job);
+	toast_busy("正在处理…");
 }
 
 static void show_login_qr(const char *key) {
@@ -725,6 +893,7 @@ static void result_cb(void *user) {
 		}
 		if (res->login_state == NETEASE_LOGIN_OK) {
 			login_stop();
+			session_checked = true;
 			update_account_label();
 			if (lv_screen_active() == login_screen) {
 				switch_screen(netease_screen);
@@ -742,9 +911,62 @@ static void result_cb(void *user) {
 		login_show_expired(res->error[0] ? res->error : "登录失败，请重试");
 		break;
 	case JOB_PROFILE:
-		if (res->count > 0) {
-			update_account_label();
+	case JOB_SESSION:
+		update_account_label();
+		if (res->count == 0 && !netease_logged_in() && res->error[0]) {
+			// The server no longer knows this session; the account row already
+			// reads 未登录, say why so a new scan is the obvious next step.
+			toast_error(res->error);
 		}
+		break;
+	case JOB_LIKED:
+		if (res->serial != list_serial) {
+			break;
+		}
+		toast_busy_end();
+		if (res->error[0]) {
+			toast_error(res->error);
+			break;
+		}
+		show_track_result(res, "我喜欢的音乐", "还没有喜欢的歌曲");
+		break;
+	case JOB_PLAYLISTS:
+		if (res->serial != playlists_serial) {
+			break;
+		}
+		toast_busy_end();
+		if (res->error[0]) {
+			toast_error(res->error);
+			break;
+		}
+		playlist_count = res->playlist_count;
+		if (playlist_count > NETEASE_MAX_PLAYLISTS) {
+			playlist_count = NETEASE_MAX_PLAYLISTS;
+		}
+		for (int i = 0; i < playlist_count; i++) {
+			playlist_list[i] = res->playlists[i];
+		}
+		fill_playlist_list();
+		switch_screen(playlists_screen);
+		break;
+	case JOB_PLAYLIST_SONGS:
+		if (res->serial != list_serial) {
+			break;
+		}
+		toast_busy_end();
+		if (res->error[0]) {
+			toast_error(res->error);
+			break;
+		}
+		show_track_result(res, res->title, "歌单里没有歌曲");
+		break;
+	case JOB_LIKE:
+		toast_busy_end();
+		if (res->error[0]) {
+			toast_error(res->error);
+			break;
+		}
+		toast_success(res->count > 0 ? "已喜欢" : "已取消喜欢");
 		break;
 	}
 	free(res);
@@ -798,6 +1020,70 @@ static void open_charts_cb(lv_event_t *e) {
 	job.kind = JOB_CHARTS;
 	charts_serial = submit_job(&job);
 	toast_busy("正在加载排行榜…");
+}
+
+static void open_liked_cb(lv_event_t *e) {
+	(void)e;
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	if (!netease_logged_in()) {
+		toast_error("请先登录网易云");
+		return;
+	}
+	job_t job = {0};
+	job.kind = JOB_LIKED;
+	list_serial = submit_job(&job);
+	toast_busy("正在加载我喜欢的音乐…");
+}
+
+static void open_playlists_cb(lv_event_t *e) {
+	(void)e;
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	if (!netease_logged_in()) {
+		toast_error("请先登录网易云");
+		return;
+	}
+	job_t job = {0};
+	job.kind = JOB_PLAYLISTS;
+	playlists_serial = submit_job(&job);
+	toast_busy("正在加载歌单…");
+}
+
+static void refresh_quality_label(void) {
+	if (quality_value) {
+		lv_label_set_text(quality_value, netease_quality_hq() ? "较高 320k" : "标准 128k");
+	}
+}
+
+static void quality_row_cb(lv_event_t *e) {
+	(void)e;
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	bool hq = !netease_quality_hq();
+	netease_set_quality(hq);
+	config_set_bool("netease", "hq", hq);
+	config_save();
+	refresh_quality_label();
+	toast_plain(hq ? "音质：较高 320k" : "音质：标准 128k");
+}
+
+// Once per run, when the NetEase home first appears: let the token endpoint
+// hand out a fresher credential if it wants to, and confirm the account still
+// exists. A session the server has forgotten is cleared and the account row
+// falls back to 未登录.
+static void home_loaded_cb(lv_event_t *e) {
+	(void)e;
+	if (session_checked || !netease_logged_in()) {
+		return;
+	}
+	session_checked = true;
+	job_t job = {0};
+	job.kind = JOB_SESSION;
+	submit_job(&job);
 }
 
 static void open_search_cb(lv_event_t *e) {
@@ -989,25 +1275,37 @@ static void build_charts_page(gui_config_t *cfg) {
 }
 
 void neteasepage_init(gui_config_t *cfg) {
+	netease_set_quality(config_get_bool("netease", "hq", false));
 	netease_screen = lv_obj_create(NULL);
 	lv_obj_add_style(netease_screen, &theme_style_screen, 0);
 	lv_obj_t *home = settingsrow_page(netease_screen, cfg, "网易云音乐");
 
 	settingsrow_action(home, "每日推荐", open_daily_cb, NULL);
 	settingsrow_action(home, "排行榜", open_charts_cb, NULL);
+	settingsrow_action(home, "我喜欢的音乐", open_liked_cb, NULL);
+	settingsrow_action(home, "我的歌单", open_playlists_cb, NULL);
 	settingsrow_action(home, "搜索歌曲", open_search_cb, NULL);
+	settingsrow_add(home, "音质", &quality_value, quality_row_cb, NULL);
+	if (quality_value) {
+		lv_label_set_long_mode(quality_value, LV_LABEL_LONG_DOT);
+		lv_obj_set_style_max_width(quality_value, lv_pct(60), 0);
+		lv_obj_set_height(quality_value, lv_font_get_line_height(&font_ui_24));
+	}
 	settingsrow_add(home, "网易云账号", &account_value, account_row_cb, NULL);
 	if (account_value) {
 		lv_label_set_long_mode(account_value, LV_LABEL_LONG_DOT);
 		lv_obj_set_style_max_width(account_value, lv_pct(60), 0);
 		lv_obj_set_height(account_value, lv_font_get_line_height(&font_ui_24));
 	}
+	refresh_quality_label();
 	update_account_label();
 
 	build_list_page(cfg);
 	build_charts_page(cfg);
+	build_playlists_page(cfg);
 	build_search_page(cfg);
 	build_login_page(cfg);
+	lv_obj_add_event_cb(netease_screen, home_loaded_cb, LV_EVENT_SCREEN_LOADED, NULL);
 	switcher_attach_back_gesture(netease_screen);
 	device_state_add_prepare_cb(neteasepage_prepare_track);
 	start_worker();
