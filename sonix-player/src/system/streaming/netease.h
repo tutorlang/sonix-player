@@ -20,9 +20,10 @@
 #define NETEASE_NAME_MAX 128
 #define NETEASE_URL_MAX 1536
 #define NETEASE_MAX_TRACKS 500
-// One search returns at most this many songs: fifty reach the list in one
-// request, so searching does not burst the endpoint and have it answer 操作频繁.
-#define NETEASE_SEARCH_LIMIT 50
+// One search returns at most this many songs: a hundred is what one request of
+// the endpoint takes, so searching is a single request and does not burst it
+// into answering 操作频繁.
+#define NETEASE_SEARCH_LIMIT 100
 #define NETEASE_MAX_CHARTS 70
 #define NETEASE_MAX_PLAYLISTS 200
 #define NETEASE_MAX_LIKED 5000
