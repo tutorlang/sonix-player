@@ -1292,6 +1292,147 @@ static void search_kind_refresh(void) {
 	}
 }
 
+// --- search history -----------------------------------------------------------
+//
+// The last few things searched for, kept in the config (one value, the entries
+// separated by '|') so they are still there after a restart. They sit under the
+// field as chips: a tap puts the text back in the field and runs it again. A
+// search that is repeated moves to the front rather than being listed twice.
+
+#define SEARCH_HISTORY_MAX 8
+#define SEARCH_HISTORY_LEN 64
+
+static lv_obj_t *search_history_head;
+static lv_obj_t *search_history_box;
+static char search_history[SEARCH_HISTORY_MAX][SEARCH_HISTORY_LEN];
+static int search_history_count;
+
+static void submit_search(void);
+
+static void search_history_save(void) {
+	char text[SEARCH_HISTORY_MAX * (SEARCH_HISTORY_LEN + 1)];
+	text[0] = '\0';
+	size_t used = 0;
+	for (int i = 0; i < search_history_count; i++) {
+		int n = snprintf(text + used, sizeof(text) - used, "%s%s", i ? "|" : "", search_history[i]);
+		if (n <= 0 || (size_t)n >= sizeof(text) - used) {
+			break;
+		}
+		used += (size_t)n;
+	}
+	config_set("netease", "searches", text);
+	config_save();
+}
+
+static void search_history_load(void) {
+	search_history_count = 0;
+	const char *saved = config_get("netease", "searches", "");
+	if (!saved) {
+		return;
+	}
+	while (*saved && search_history_count < SEARCH_HISTORY_MAX) {
+		const char *sep = strchr(saved, '|');
+		size_t len = sep ? (size_t)(sep - saved) : strlen(saved);
+		if (len > 0 && len < SEARCH_HISTORY_LEN) {
+			memcpy(search_history[search_history_count], saved, len);
+			search_history[search_history_count][len] = '\0';
+			search_history_count++;
+		}
+		if (!sep) {
+			break;
+		}
+		saved = sep + 1;
+	}
+}
+
+static void search_history_chip_cb(lv_event_t *e) {
+	if (switcher_back_drag_active() || !search_field) {
+		return;
+	}
+	int index = (int)(intptr_t)lv_event_get_user_data(e);
+	if (index < 0 || index >= search_history_count) {
+		return;
+	}
+	// set_text leaves the caret at the end, so the keyboard goes on from there.
+	lv_textarea_set_text(search_field, search_history[index]);
+	submit_search();
+}
+
+static void search_history_clear_confirmed(void *user) {
+	(void)user;
+	search_history_count = 0;
+	search_history_save();
+	if (search_history_box) {
+		lv_obj_clean(search_history_box);
+	}
+	if (search_history_head) {
+		lv_obj_set_hidden(search_history_head, true);
+	}
+	toast_success("已清空搜索历史");
+}
+
+static void search_history_clear_cb(lv_event_t *e) {
+	(void)e;
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	confirm_show("清空搜索历史", "确定要清空最近搜索吗？", "清空", search_history_clear_confirmed, NULL);
+}
+
+// Repaints the chips (and hides the whole block when there is nothing to
+// show).
+static void search_history_refresh(void) {
+	if (!search_history_box || !search_history_head) {
+		return;
+	}
+	lv_obj_clean(search_history_box);
+	for (int i = 0; i < search_history_count; i++) {
+		lv_obj_t *chip = settingsrow_pill_text(search_history_box, search_history[i], i, search_history_chip_cb);
+		lv_obj_set_height(chip, 48);
+		lv_obj_set_style_pad_hor(chip, 18, 0);
+	}
+	lv_obj_set_hidden(search_history_head, search_history_count == 0);
+}
+
+static void search_history_add(const char *query) {
+	if (!query || !query[0]) {
+		return;
+	}
+	// No '|' inside an entry: it is the separator on disk.
+	char entry[SEARCH_HISTORY_LEN];
+	size_t used = 0;
+	for (const char *p = query; *p && used + 1 < sizeof(entry); p++) {
+		entry[used++] = *p == '|' ? ' ' : *p;
+	}
+	entry[used] = '\0';
+	int found = -1;
+	for (int i = 0; i < search_history_count; i++) {
+		if (strcmp(search_history[i], entry) == 0) {
+			found = i;
+			break;
+		}
+	}
+	// An entry already on the list is taken out of its place; when the list is
+	// full the oldest goes instead. What is left shifts down one and the entry
+	// becomes the first.
+	int keep;
+	if (found >= 0) {
+		for (int i = found; i + 1 < search_history_count; i++) {
+			memcpy(search_history[i], search_history[i + 1], sizeof(search_history[0]));
+		}
+		keep = search_history_count - 1;
+	} else {
+		keep = search_history_count < SEARCH_HISTORY_MAX ? search_history_count : SEARCH_HISTORY_MAX - 1;
+	}
+	if (keep > 0) {
+		memmove(search_history[1], search_history[0], (size_t)keep * sizeof(search_history[0]));
+	}
+	snprintf(search_history[0], sizeof(search_history[0]), "%s", entry);
+	search_history_count = keep + 1;
+	search_history_save();
+	search_history_refresh();
+}
+
 // Trims the field and starts the search the chosen kind asks for.
 static void submit_search(void) {
 	if (!search_field) {
@@ -1311,6 +1452,7 @@ static void submit_search(void) {
 	if (!start[0]) {
 		return;
 	}
+	search_history_add(start);
 	job_t job = {0};
 	snprintf(job.query, sizeof(job.query), "%s", start);
 	switch (search_kind) {
@@ -1690,6 +1832,51 @@ static void build_search_page(gui_config_t *cfg) {
 
 	search_keyboard = keyboard_create(search_screen, cfg->screen_width, 316, search_field, NULL, "搜索",
 									  search_accept_cb, NULL);
+
+	// The history block under the field: a heading with a 清空 pill, then the
+	// past searches as chips in a box that scrolls when they do not fit above
+	// the keyboard.
+	int hist_top = field_top + 62 + 16;
+	int hist_h = (int)cfg->screen_height - 316 - 12 - hist_top;
+	if (hist_h < 96) {
+		hist_h = 96;
+	}
+	int content_w = cfg->screen_width - 2 * cfg->padding;
+
+	search_history_head = lv_obj_create(search_screen);
+	lv_obj_set_size(search_history_head, content_w, LV_SIZE_CONTENT);
+	lv_obj_set_style_bg_opa(search_history_head, 0, 0);
+	lv_obj_set_style_border_width(search_history_head, 0, 0);
+	lv_obj_set_style_pad_all(search_history_head, 0, 0);
+	lv_obj_set_scrollable(search_history_head, false);
+	lv_obj_set_flex_flow(search_history_head, LV_FLEX_FLOW_ROW);
+	lv_obj_set_flex_align(search_history_head, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	lv_obj_align(search_history_head, LV_ALIGN_TOP_LEFT, cfg->padding, hist_top);
+
+	lv_obj_t *hist_label = lv_label_create(search_history_head);
+	lv_label_set_text(hist_label, "最近搜索");
+	lv_obj_add_style(hist_label, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(hist_label, &font_ui_20, 0);
+
+	lv_obj_t *hist_clear = settingsrow_pill_text(search_history_head, "清空", 0, search_history_clear_cb);
+	lv_obj_set_height(hist_clear, 44);
+	lv_obj_set_style_pad_hor(hist_clear, 18, 0);
+
+	search_history_box = lv_obj_create(search_screen);
+	lv_obj_set_size(search_history_box, content_w, hist_h - 52);
+	lv_obj_set_style_bg_opa(search_history_box, 0, 0);
+	lv_obj_set_style_border_width(search_history_box, 0, 0);
+	lv_obj_set_style_pad_all(search_history_box, 0, 0);
+	lv_obj_set_style_pad_gap(search_history_box, 10, 0);
+	lv_obj_set_scrollable(search_history_box, true);
+	lv_obj_set_scroll_dir(search_history_box, LV_DIR_VER);
+	lv_obj_set_scrollbar_mode(search_history_box, LV_SCROLLBAR_MODE_OFF);
+	lv_obj_set_flex_flow(search_history_box, LV_FLEX_FLOW_ROW_WRAP);
+	lv_obj_set_flex_align(search_history_box, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+	lv_obj_align(search_history_box, LV_ALIGN_TOP_LEFT, cfg->padding, hist_top + 52);
+
+	search_history_load();
+	search_history_refresh();
 	switcher_attach_back_gesture(search_screen);
 }
 
