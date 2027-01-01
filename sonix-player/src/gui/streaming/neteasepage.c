@@ -71,8 +71,8 @@ static netease_track_t list_tracks[NETEASE_MAX_TRACKS];
 static int list_count;
 static netease_chart_t chart_list[NETEASE_MAX_CHARTS];
 static int chart_count;
-static netease_playlist_t playlist_list[NETEASE_MAX_PLAYLISTS];
-static int playlist_count;
+static netease_playlist_t account_playlist_list[NETEASE_MAX_PLAYLISTS];
+static int account_playlist_count;
 
 typedef enum {
 	JOB_SEARCH = 0,
@@ -114,7 +114,7 @@ typedef struct {
 	netease_playlist_t playlists[NETEASE_MAX_PLAYLISTS];
 	int count;
 	int chart_count;
-	int playlist_count;
+	int account_playlist_count;
 	char title[96];
 	int queue_index;
 	char key[NETEASE_LOGIN_KEY_MAX];
@@ -258,9 +258,9 @@ static void *worker_main(void *arg) {
 			}
 			break;
 		case JOB_PLAYLISTS:
-			res->playlist_count = netease_user_playlists(res->playlists, NETEASE_MAX_PLAYLISTS);
-			if (res->playlist_count < 0) {
-				res->playlist_count = 0;
+			res->account_playlist_count = netease_user_playlists(res->playlists, NETEASE_MAX_PLAYLISTS);
+			if (res->account_playlist_count < 0) {
+				res->account_playlist_count = 0;
 				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
 			}
 			break;
@@ -511,19 +511,19 @@ static void playlist_row_clicked_cb(lv_event_t *e) {
 		return;
 	}
 	int index = (int)(intptr_t)lv_event_get_user_data(e);
-	if (index < 0 || index >= playlist_count) {
+	if (index < 0 || index >= account_playlist_count) {
 		return;
 	}
 	job_t job = {0};
 	job.kind = JOB_PLAYLIST_SONGS;
-	job.id = playlist_list[index].id;
-	snprintf(job.title, sizeof(job.title), "%s", playlist_list[index].name);
+	job.id = account_playlist_list[index].id;
+	snprintf(job.title, sizeof(job.title), "%s", account_playlist_list[index].name);
 	list_serial = submit_job(&job);
 	toast_busy("正在加载歌单…");
 }
 
 static void make_playlist_row(int index) {
-	const netease_playlist_t *p = &playlist_list[index];
+	const netease_playlist_t *p = &account_playlist_list[index];
 	lv_obj_t *row = lv_btn_create(playlists_container);
 	lv_obj_set_size(row, lv_pct(100), 88);
 	lv_obj_add_style(row, &theme_style_card, 0);
@@ -562,10 +562,10 @@ static void make_playlist_row(int index) {
 
 static void fill_playlist_list(void) {
 	lv_obj_clean(playlists_container);
-	for (int i = 0; i < playlist_count; i++) {
+	for (int i = 0; i < account_playlist_count; i++) {
 		make_playlist_row(i);
 	}
-	lv_obj_set_hidden(playlists_empty, playlist_count != 0);
+	lv_obj_set_hidden(playlists_empty, account_playlist_count != 0);
 }
 
 static void build_playlists_page(gui_config_t *cfg) {
@@ -939,12 +939,12 @@ static void result_cb(void *user) {
 			toast_error(res->error);
 			break;
 		}
-		playlist_count = res->playlist_count;
-		if (playlist_count > NETEASE_MAX_PLAYLISTS) {
-			playlist_count = NETEASE_MAX_PLAYLISTS;
+		account_playlist_count = res->account_playlist_count;
+		if (account_playlist_count > NETEASE_MAX_PLAYLISTS) {
+			account_playlist_count = NETEASE_MAX_PLAYLISTS;
 		}
-		for (int i = 0; i < playlist_count; i++) {
-			playlist_list[i] = res->playlists[i];
+		for (int i = 0; i < account_playlist_count; i++) {
+			account_playlist_list[i] = res->playlists[i];
 		}
 		fill_playlist_list();
 		switch_screen(playlists_screen);
