@@ -1,41 +1,44 @@
-# Sonix Player（海贝 R1 中文版）
+# Sonix Player（海贝 R1 中文版 + 网易云音乐）
 
-基于 [Sonix Player](https://github.com/Tartarus6/sonix-player) v1.3.4 的分支，为海贝 R1 增加了**中文歌名拼音排序**和**中文拼音输入法**。
+基于 [Sonix Player](https://github.com/Tartarus6/sonix-player) v1.3.4 的分支，为海贝 R1 增加了**中文歌名拼音排序**、**中文拼音输入法**和**网易云音乐**。
+
+> ⚠️ 这里的固件只适用于**海贝 R1**，不要刷到 R3 Pro II。
+
+## 最新固件
+
+[v1.3.4-pinyin.1-netease.22 - 中文拼音输入法 + 网易云音乐（R1 测试版）](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.22)
+
+- 文件：`r1.upt`
+- 大小：44,996,608 字节
+- SHA-256：`90913bd1210a9fe50065150f47616d8472b8adce4b7ce008ca064078812c0fad`
+- 状态：已在实机（海贝 R1）验证：扫码登录、个性化每日推荐、榜单 / 我喜欢的音乐 / 我的歌单、长按喜欢、六档音质（无损 FLAC / Hi-Res / 超清母带可正常播放）、缓存显示与手动清理、500 首列表。
+- 上一版：[v1.3.4-pinyin.1-netease.21](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.21)（与 .22 只差列表/缓存上限与缓存管理入口）
 
 ## 主要功能
 
 - **中文拼音排序**：歌手、歌名、专辑按拼音首字母与完整拼音排序，并归入 A–Z 索引条；已有媒体库第一次启动时会在后台自动重建排序键。
 - **中文拼音键盘「中文（拼音）」**：全拼输入，候选条显示常用单字和 5 万条常用词组；边打边出词，候选可翻页；空格或确认键自动选第一个候选；「中/英」一键切换；密码框自动按英文处理。
-- **流媒体**：已内置上游 v1.3.4 的 Tidal / Qobuz / Podcast Index / Last.fm 密钥（封存进固件），播客和 Last.fm 可直接使用；Last.fm 登录在设置里扫码。
-- 其余功能沿用上游：常见音频格式、蓝牙、Wi‑Fi、AirPlay / DLNA、封面歌词等。
-- 说明：流媒体走的是各服务的非官方/第三方接口，可能随服务方调整而失效；VIP 与版权受限的歌曲能否播放取决于账号和服务方。
-
-## 下载固件
-
-最新固件：[v1.3.4-pinyin.1-ime.3 - 中文拼音输入法 + 流媒体（R1 精简版）](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-ime.3)
-
-- 文件：`r1.upt`
-- 大小：45,062,144 字节
-- SHA-256：`c94b9f31b80ec862dc5218204fae20d57bb2a4fa21a0e0a840779b2f7cc78032`
-- ⚠️ 只适用于**海贝 R1**，不要刷到 R3 Pro II。
-- 备用：不想要流媒体可以刷 [v1.3.4-pinyin.1-ime.2](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-ime.2)（大小相同，功能只差流媒体密钥）。
+- **网易云音乐（测试版）**：
+  - 扫码登录（登录状态保存在设备上，重启后仍有效）。
+  - 每日推荐（登录后是个人化列表）、排行榜（全部榜单）、搜索歌曲、我喜欢的音乐、我的歌单（账号自己的与收藏的）。
+  - 列表最多 500 首；在任意歌曲列表**长按**一行可喜欢 / 取消喜欢。
+  - 音质六档循环：标准 128k / 较高 192k / 极高 320k / 无损 FLAC / Hi-Res / 超清母带。账号或歌曲没有更高音源时服务端会自动降级并照常播放；无损及以上需要黑胶会员。
+  - 缓存：边下载边播放，缓存写在 `.local/netease-cache`；网易云首页的「缓存」一行显示已用空间，点按确认后可手动清理。缓存会在关机 / 升级 / 恢复出厂时自动清空。
+- **其他**：已移除 Tidal / Qobuz（原上游的入口、缓存、收藏、密钥均已删除）；播客、电台与 Last.fm 仍保留可用。
+- 其余功能沿用上游：常见音频格式（含 FLAC / APE / DSD / Opus 等）、蓝牙、Wi‑Fi、AirPlay / DLNA、封面歌词、电子书等。
 
 ## 刷机步骤
 
 1. 先给播放器充电，电量保持在 30% 以上。
 2. 把 `r1.upt` 复制到 microSD 卡根目录。
-3. 在播放器里打开：**设置 → 系统 → 更新固件 → 从 SD 卡**。
+3. 在播放器里打开：**设置 → 系统 → 更新固件 → 从 SD 卡**（原厂系统则用原厂的「从 SD 卡升级固件」）。
 4. 等待屏幕出现 “Upgrading...” → “Succeeded”，然后会自动重启。
-
-如果当前还在原厂系统，也可以用原厂的“从 SD 卡升级固件”。
 
 ## 刷机失败怎么恢复
 
 1. 长按电源键 15 秒以上，强制关机。
 2. 把**海贝原厂 R1 固件**改名为 `r1.upt`，放到 SD 卡根目录（卡上不要留其他 `r1.upt`）。
 3. 插卡开机，设备会自动重刷原厂固件，完成后自动重启。
-
-小提示：这个固件打包时加了 `--strip-debug-tools`，去掉了原厂调试工具，镜像比之前更小、更稳。之前那版 `v1.3.4-pinyin.1-ime.1` 会因为镜像偏大卡在 80%，已经从 Release 删除，请使用上面的 ime.2。
 
 ## 中文输入法怎么用
 
@@ -45,12 +48,23 @@
 - 输入拼音（例如 `yiny`、`yinyue`、`zhongguo`、`xianzai`），候选条会显示单字和词组；空格或确认键会选第一个候选；`>` 翻页。
 - 想输入英文小写时，按「英」切到英文模式；密码框会自动按英文处理。
 
+## 网易云音乐怎么用
+
+- 入口在流媒体 / 网易云音乐页面（与播客、电台在同一处）。
+- 首页各行：每日推荐、排行榜、我喜欢的音乐、我的歌单、搜索歌曲、音质、缓存、网易云账号。
+- **网易云账号**：点按进入登录页，用手机网易云音乐 App 扫码并确认；登录成功会显示昵称。点按已登录的账号可以退出登录。
+- **音质**：点按循环切换六档；选中后对之后拉取的歌曲生效，之前已缓存的歌曲按原档位播放（缓存按档位分开存）。日志里会写明「请求哪一档 / 实际给到哪一档 / 格式 / 码率」。
+- **长按喜欢**：在任意歌曲列表里长按一行，即加入或移除「我喜欢的音乐」。
+- **缓存**：显示 `.local/netease-cache` 已用空间，点按 → 确认 → 清理。正在下载的文件会保留，正在播放的歌曲不受影响。
+- 说明：网易云走的是非官方接口，可能随服务方调整而失效；VIP 与版权受限曲目能否播放、能到哪一档取决于账号和服务方。缓存不跨重启（关机自动清空）。
+
 ## 源码与构建
 
-- 功能分支：[feat/zh-ime](https://github.com/tutorlang/sonix-player/tree/feat/zh-ime)（包含拼音排序和中文输入法）
-- 默认分支 `main` 里放着 GitHub Actions 构建工作流 `Build R1 firmware (zh pinyin IME)`
+- 功能分支：[feat/netease](https://github.com/tutorlang/sonix-player/tree/feat/netease)（含拼音排序、中文输入法与网易云音乐改动）
+- 默认分支 `main` 里放着 GitHub Actions 构建工作流 `Build R1 firmware (zh pinyin IME)`，只有改动工作流文件才会触发构建（`RELEASE_TAG` 控制发布版本号）
 - 词库生成脚本：`sonix-player/tools/gen_pydict.py`（数据来自 pinyin-data、phrase-pinyin-data、jieba，均为 MIT 许可）
 - 构建记录：[GitHub Actions](https://github.com/tutorlang/sonix-player/actions)
+- 发布说明里各版本改动见 [Releases](https://github.com/tutorlang/sonix-player/releases)
 
 ## 更多
 
