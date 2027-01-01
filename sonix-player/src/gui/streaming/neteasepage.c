@@ -166,7 +166,7 @@ static void *worker_main(void *arg) {
 
 		switch (job.kind) {
 		case JOB_SEARCH:
-			res->count = netease_search(job.query, res->tracks, NETEASE_MAX_TRACKS);
+			res->count = netease_search(job.query, res->tracks, NETEASE_SEARCH_LIMIT);
 			if (res->count < 0) {
 				res->count = 0;
 				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());

@@ -649,18 +649,24 @@ int netease_search(const char *query, netease_track_t *out, int max) {
 		set_error("搜索内容太长");
 		return -1;
 	}
-	if (max > NETEASE_MAX_TRACKS) {
-		max = NETEASE_MAX_TRACKS;
+	if (max > NETEASE_SEARCH_LIMIT) {
+		max = NETEASE_SEARCH_LIMIT;
 	}
-	// A hundred hits per call: the endpoint answers a larger limit with an
+	// Fifty hits: one call, so a search is a single request. A hundred is the
+	// most one call takes -- the endpoint answers a larger limit with an
 	// empty body. Pages are walked until the asked-for count is collected or a
 	// page comes back short, and an id already on the list is skipped -- the
 	// remote index does return the same song on neighbouring pages.
 	int written = 0;
 	for (int offset = 0; offset < 1000 && written < max; offset += SONG_PAGE) {
+		// Ask for what is still missing, up to the hundred one call takes: a
+		// search of fifty is one request for fifty.
+		int page = max - written;
+		if (page > SONG_PAGE) {
+			page = SONG_PAGE;
+		}
 		char path[1400];
-		snprintf(path, sizeof(path), "/api/search/get/web?s=%s&type=1&limit=%d&offset=%d", encoded, SONG_PAGE,
-				 offset);
+		snprintf(path, sizeof(path), "/api/search/get/web?s=%s&type=1&limit=%d&offset=%d", encoded, page, offset);
 
 		char *body = NULL;
 		json_doc_t doc;
@@ -695,7 +701,7 @@ int netease_search(const char *query, netease_track_t *out, int max) {
 			written++;
 		}
 		api_done(body, &doc);
-		if (count < SONG_PAGE) {
+		if (count < page) {
 			break;
 		}
 	}
