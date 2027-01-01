@@ -93,6 +93,12 @@ void player_key_play_pause(void);
 void player_key_next(void);
 void player_key_prev(void);
 
+// Whether the previous key always goes back a track ([player] prev_mode, set
+// on the Playback settings page). False -- the default -- keeps the rule every
+// player follows: a press past the first few seconds restarts the track, and
+// the second press goes back.
+bool player_prev_always_previous(void);
+
 // What the player's on-screen prev/next buttons do: seconds-sized skips on an
 // audiobook or podcast, previous/next track otherwise. The control centre
 // calls these so that it behaves exactly like the player.

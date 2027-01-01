@@ -4171,6 +4171,13 @@ static void play_btn_event_cb(lv_event_t *e) {
 // changed station along the list the station came from, or there was nowhere
 // to go, or the station is still connecting (see apply_connecting()), and it
 // did nothing. False when no station is loaded and the press is the queue's.
+// What the previous key means. The default is the rule every player follows:
+// past the first few seconds a press restarts the track, and the press after
+// that goes back. The playback settings page can make it always go back
+// ([player] prev_mode = 1) for whoever does not want the double press. Read on
+// every press, so the setting takes effect at once.
+bool player_prev_always_previous(void) { return config_get_int("player", "prev_mode", 0) != 0; }
+
 static bool live_step(int step) {
 	if (!radio_is_active()) {
 		return false;
@@ -4204,8 +4211,9 @@ void player_screen_prev(void) {
 
 	// Past the first three seconds, prev restarts the track instead of leaving
 	// it: the same rule every player follows, so a double press is what goes
-	// back.
-	if (state.progress_current_secs > 3.0) {
+	// back. The playback settings page can ask for the plain previous-track
+	// key instead ([player] prev_mode), for whoever does not want the double.
+	if (!player_prev_always_previous() && state.progress_current_secs > 3.0) {
 		device_state_seek(0); // far enough in -> restart current track
 	} else if (device_state_prev(NULL, 0)) {
 		refresh_now_playing(); // near the start -> go to previous track
@@ -4299,7 +4307,7 @@ void player_key_prev(void) {
 	if (dlna_owns_playback()) {
 		// As elsewhere: within the first few seconds go back to the start,
 		// later ask for the previous track -- only here the phone is asked.
-		if (state.progress_current_secs > 3.0) {
+		if (!player_prev_always_previous() && state.progress_current_secs > 3.0) {
 			device_state_seek(0);
 		} else {
 			dlna_request_prev();
@@ -4313,7 +4321,7 @@ void player_key_prev(void) {
 		return;
 	}
 
-	if (state.progress_current_secs > 3.0) {
+	if (!player_prev_always_previous() && state.progress_current_secs > 3.0) {
 		device_state_seek(0);
 	} else if (device_state_prev(NULL, 0)) {
 		refresh_now_playing();

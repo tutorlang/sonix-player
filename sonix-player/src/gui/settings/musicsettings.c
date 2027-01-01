@@ -1684,6 +1684,31 @@ static void queue_add_pick_cb(lv_event_t *e) {
 	queue_add_refresh();
 }
 
+// What the previous key does: restart the track once it is a few seconds in and
+// go back only on the second press (the rule every player follows), or always go
+// straight to the previous track. player_prev_always_previous() reads the same
+// setting on every press. This page only shows it.
+static lv_obj_t *prev_restart_pill;
+static lv_obj_t *prev_previous_pill;
+
+static void prev_key_refresh(void) {
+	if (!prev_restart_pill) {
+		return;
+	}
+	bool always = player_prev_always_previous();
+	settingsrow_pill_active(prev_restart_pill, !always);
+	settingsrow_pill_active(prev_previous_pill, always);
+}
+
+static void prev_key_pick_cb(lv_event_t *e) {
+	if (player_sheet_drag_active() || switcher_back_drag_active()) {
+		return;
+	}
+	config_set_int("player", "prev_mode", lv_event_get_user_data(e) != NULL ? 1 : 0);
+	config_save();
+	prev_key_refresh();
+}
+
 static void build_playback_page(gui_config_t *cfg) {
 	playback_screen = lv_obj_create(NULL);
 	lv_obj_t *container = settingsrow_page(playback_screen, cfg, "musicsettings_playback_queue");
@@ -1699,6 +1724,17 @@ static void build_playback_page(gui_config_t *cfg) {
 	queue_end_pill = settingsrow_pill(queue_pills, "queue_add_end", 1, queue_add_pick_cb);
 	queue_add_refresh();
 	theme_register_refresh(queue_add_refresh);
+
+	// What the previous key does on the player and on the side of the player:
+	// restart this track first (and go back on the second press), or always the
+	// previous track.
+	lv_obj_t *prev_pills = NULL;
+	settingsrow_pills(container, "musicsettings_prev_key", &prev_pills);
+	prev_restart_pill = settingsrow_pill(prev_pills, "musicsettings_prev_restart", 0, prev_key_pick_cb);
+	prev_previous_pill = settingsrow_pill(prev_pills, "musicsettings_prev_previous", 1, prev_key_pick_cb);
+	prev_key_refresh();
+	theme_register_refresh(prev_key_refresh);
+	option_note(container, "musicsettings_prev_key_note");
 
 	// Which of the two shuffles "Play in random order" starts. The mode button
 	// on the player still reaches both by hand; this only decides what that one
