@@ -25,14 +25,14 @@
 #define EAPI_LOGIN_HEADER                                                                                              \
 	"{\\\"os\\\":\\\"pc\\\",\\\"appver\\\":\\\"\\\",\\\"osver\\\":\\\"\\\",\\\"deviceId\\\":\\\"pyncm!\\\"}"
 
-static char music_u[768];
+static char music_u[2048];
 static char csrf[128];
 static char user_id[32];
 static char display_name[128];
 // Other cookies the login flow hands out (NMTID and friends). The QR key and
 // the poll must look like the same client, so these are carried from the
 // unikey request to every poll and API call, as a browser's cookie jar would.
-static char cookie_jar[1400];
+static char cookie_jar[4096];
 // Which QR endpoint issued the current key: 1 = EAPI on interface3, 0 = the
 // old plain /api route on music.163.com. The poll must use the same one.
 static int login_use_eapi;
@@ -107,7 +107,7 @@ static void load_session(void) {
 	if (!f) {
 		return;
 	}
-	char line[1024];
+	char line[3072];
 	while (fgets(line, sizeof(line), f)) {
 		line[strcspn(line, "\r\n")] = '\0';
 		char *eq = strchr(line, '=');
@@ -222,7 +222,7 @@ static void cookie_jar_add_pair(const char *name, const char *value) {
 	if (!name || !name[0] || !value || !value[0] || pairs_has(cookie_jar, name)) {
 		return;
 	}
-	char item[640];
+	char item[2400];
 	int n = snprintf(item, sizeof(item), "%s=%s", name, value);
 	if (n <= 0 || (size_t)n >= sizeof(item)) {
 		return;
@@ -262,7 +262,7 @@ static void cookie_jar_add_pairs(const char *pairs) {
 			if (name_len < sizeof(name)) {
 				memcpy(name, p, name_len);
 				name[name_len] = '\0';
-				char value[640];
+				char value[2300];
 				size_t value_len = len - name_len - 1;
 				if (value_len < sizeof(value)) {
 					memcpy(value, eq + 1, value_len);
@@ -279,7 +279,7 @@ static void cookie_jar_add_pairs(const char *pairs) {
 }
 
 static void build_headers(char *out, size_t size) {
-	char all[1800];
+	char all[5200];
 	snprintf(all, sizeof(all), "%s", cookie_jar);
 	if (music_u[0] && !pairs_has(all, "MUSIC_U")) {
 		size_t used = strlen(all);
@@ -303,7 +303,7 @@ static bool api_get(const char *path, char **body, json_doc_t *doc, int *status_
 	clear_error();
 	char url[1800];
 	snprintf(url, sizeof(url), "%s%s", API_HOST, path);
-	char headers[1200];
+	char headers[5200];
 	build_headers(headers, sizeof(headers));
 
 	http_req_t req = {
@@ -342,7 +342,7 @@ static bool api_post_form(const char *path, const char *form, char **body, json_
 	clear_error();
 	char url[1800];
 	snprintf(url, sizeof(url), "%s%s", API_HOST, path);
-	char headers[1200];
+	char headers[5200];
 	build_headers(headers, sizeof(headers));
 
 	http_req_t req = {
@@ -429,7 +429,7 @@ static bool eapi_post(const char *api_path, const char *payload, char **body, js
 	// The session is kept in music_u/csrf rather than in cookie_jar (the jar
 	// is per run), so EAPI calls made after a restart have to put it back on
 	// the wire here -- otherwise a signed-in account looks anonymous.
-	char cookies[2400];
+	char cookies[5200];
 	snprintf(cookies, sizeof(cookies), "os=pc; appver=; osver=; deviceId=pyncm!");
 	size_t used = strlen(cookies);
 	if (cookie_jar[0] && used + 2 + strlen(cookie_jar) < sizeof(cookies)) {
@@ -447,7 +447,7 @@ static bool eapi_post(const char *api_path, const char *payload, char **body, js
 			snprintf(cookies + used, sizeof(cookies) - used, "; __csrf=%s", csrf);
 		}
 	}
-	char headers[2700];
+	char headers[5600];
 	snprintf(headers, sizeof(headers), "Cookie: %s\r\nReferer: https://music.163.com/\r\n", cookies);
 	http_req_t req = {
 		.method = "POST",
@@ -694,9 +694,9 @@ int netease_recommend(netease_track_t *out, int max) {
 		int status = 0;
 		bool fetched = false;
 		if (session_use_eapi) {
-			char hdr[2300];
+			char hdr[2600];
 			eapi_session_header(hdr, sizeof(hdr));
-			char payload[2500];
+			char payload[2800];
 			snprintf(payload, sizeof(payload), "{\"header\":\"%s\"}", hdr);
 			fetched = eapi_post("/api/v3/discovery/recommend/songs", payload, &body, &doc, &status);
 		} else {
@@ -950,7 +950,7 @@ int netease_user_playlists(netease_playlist_t *out, int max) {
 	int status = 0;
 	bool fetched = false;
 	if (session_use_eapi) {
-		char hdr[2300];
+		char hdr[2600];
 		eapi_session_header(hdr, sizeof(hdr));
 		char payload[2800];
 		snprintf(payload, sizeof(payload),
@@ -1047,7 +1047,7 @@ static bool load_liked_ids(void) {
 	int status = 0;
 	bool fetched = false;
 	if (session_use_eapi) {
-		char hdr[2300];
+		char hdr[2600];
 		eapi_session_header(hdr, sizeof(hdr));
 		char payload[2800];
 		snprintf(payload, sizeof(payload), "{\"uid\":\"%s\",\"header\":\"%s\"}", user_id, hdr);
@@ -1107,7 +1107,7 @@ int netease_toggle_like(long long id) {
 	json_doc_t doc;
 	int status = 0;
 	if (session_use_eapi) {
-		char hdr[2300];
+		char hdr[2600];
 		eapi_session_header(hdr, sizeof(hdr));
 		char payload[2800];
 		snprintf(payload, sizeof(payload), "{\"trackId\":%lld,\"like\":%s,\"header\":\"%s\"}", id,
@@ -1383,9 +1383,9 @@ bool netease_refresh_profile(void) {
 	// session in both the Cookie line and the header. A session minted by the
 	// QR login is not always accepted on the plain web route.
 	if (uid <= 0) {
-		char hdr[2300];
+		char hdr[2600];
 		eapi_session_header(hdr, sizeof(hdr));
-		char payload[2500];
+		char payload[2800];
 		snprintf(payload, sizeof(payload), "{\"header\":\"%s\"}", hdr);
 		char *body = NULL;
 		json_doc_t doc;
@@ -1453,7 +1453,7 @@ netease_login_state_t netease_login_poll(const char *key) {
 		return NETEASE_LOGIN_ERROR;
 	}
 	// Read the captured cookies before any other request can overwrite them.
-	char jar[1536];
+	char jar[4096];
 	snprintf(jar, sizeof(jar), "%s", http_last_set_cookie());
 	// Newer clients answer the confirmed login with the credential in the
 	// x-refresh-token response header and no MUSIC_U cookie at all, so grab it
@@ -1502,7 +1502,7 @@ netease_login_state_t netease_login_poll(const char *key) {
 		cookie_value(jar, "__csrf", found_csrf, sizeof(found_csrf));
 	}
 	if (!found_music[0]) {
-		char json_cookie[1536] = "";
+		char json_cookie[4096] = "";
 		if (json_obj_str(&doc, root, "cookie", json_cookie, sizeof(json_cookie))) {
 			cookie_value(json_cookie, "MUSIC_U", found_music, sizeof(found_music));
 			cookie_value(json_cookie, "__csrf", found_csrf, sizeof(found_csrf));

@@ -40,7 +40,7 @@ static __thread char last_final_url[2600];
 
 // Cookies from the last response on this thread, name=value only. See
 // http_last_set_cookie() in http.h.
-static __thread char last_set_cookie[1536];
+static __thread char last_set_cookie[4096];
 
 // The x-refresh-token header of this thread's last response, or empty. NetEase
 // hands out the QR login credential in this header instead of a cookie. See
@@ -708,7 +708,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 				 body_len);
 	}
 
-	char request[4096];
+	char request[8192];
 	const char *agent = req->user_agent && req->user_agent[0] ? req->user_agent : HTTP_USER_AGENT;
 	int n = snprintf(request, sizeof(request),
 					 "%s %s HTTP/1.0\r\n"
