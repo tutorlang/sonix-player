@@ -67,6 +67,13 @@ const char *http_last_final_url(void);
 // the next request on the same thread, like http_last_final_url().
 const char *http_last_set_cookie(void);
 
+// The x-refresh-token header from this thread's last request, or an empty
+// string. Newer NetEase clients answer a confirmed QR login (803) with the
+// session credential in this header and no MUSIC_U cookie at all; the value
+// is used as the MUSIC_U cookie. Per thread and valid until the next request
+// on the same thread, so copy it before anything else is sent.
+const char *http_last_refresh_token(void);
+
 // ---------------------------------------------------------------------------
 // Requests that are not GET
 //

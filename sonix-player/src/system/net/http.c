@@ -42,8 +42,14 @@ static __thread char last_final_url[2600];
 // http_last_set_cookie() in http.h.
 static __thread char last_set_cookie[1536];
 
+// The x-refresh-token header of this thread's last response, or empty. NetEase
+// hands out the QR login credential in this header instead of a cookie. See
+// http_last_refresh_token() in http.h.
+static __thread char last_refresh_token[1024];
+
 const char *http_last_final_url(void) { return last_final_url; }
 const char *http_last_set_cookie(void) { return last_set_cookie; }
+const char *http_last_refresh_token(void) { return last_refresh_token; }
 
 // Appends every Set-Cookie line in `headers` to last_set_cookie, keeping only
 // the name=value part. Called for each response, so redirect hops accumulate
@@ -446,6 +452,14 @@ static bool header_value(const char *headers, const char *name, char *out, size_
 	return false;
 }
 
+// Copies the x-refresh-token response header into last_refresh_token, or
+// clears it when the response did not carry one. The header is a bare token
+// value, so the generic header lookup is all that is needed.
+static void capture_refresh_token(const char *headers) {
+	last_refresh_token[0] = '\0';
+	header_value(headers, "x-refresh-token", last_refresh_token, sizeof(last_refresh_token));
+}
+
 // ---------------------------------------------------------------------------
 // http_get
 // ---------------------------------------------------------------------------
@@ -732,6 +746,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	*status_out = status;
 	if (status > 0) {
 		capture_set_cookie(headers);
+		capture_refresh_token(headers);
 	}
 
 	if (status >= 300 && status < 400) {
@@ -839,6 +854,7 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *ou
 
 	clear_last_error();
 	last_set_cookie[0] = '\0';
+	last_refresh_token[0] = '\0';
 
 	char current[2600];
 	snprintf(current, sizeof(current), "%s", url);

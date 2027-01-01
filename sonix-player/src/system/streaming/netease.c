@@ -1055,12 +1055,21 @@ netease_login_state_t netease_login_poll(const char *key) {
 	// Read the captured cookies before any other request can overwrite them.
 	char jar[1536];
 	snprintf(jar, sizeof(jar), "%s", http_last_set_cookie());
+	// Newer clients answer the confirmed login with the credential in the
+	// x-refresh-token response header and no MUSIC_U cookie at all, so grab it
+	// now, while this thread's last response is still the poll.
+	char refresh_token[sizeof(music_u)] = "";
+	const char *refresh_header = http_last_refresh_token();
+	if (refresh_header && refresh_header[0] && strlen(refresh_header) < sizeof(refresh_token)) {
+		snprintf(refresh_token, sizeof(refresh_token), "%s", refresh_header);
+	}
 
 	int root = json_root(&doc);
 	long code = json_obj_long(&doc, root, "code", 0);
-	fprintf(stderr, "netease: QR poll key=%s -> code %ld (set-cookie: %s, jar MUSIC_U=%s NMTID=%s)\n", key, code,
-			http_last_set_cookie()[0] ? "yes" : "no", pairs_has(cookie_jar, "MUSIC_U") ? "yes" : "no",
-			pairs_has(cookie_jar, "NMTID") ? "yes" : "no");
+	fprintf(stderr, "netease: QR poll key=%s -> code %ld (set-cookie: %s, jar MUSIC_U=%s NMTID=%s, x-refresh-token: %s %zu chars)\n",
+			key, code, http_last_set_cookie()[0] ? "yes" : "no", pairs_has(cookie_jar, "MUSIC_U") ? "yes" : "no",
+			pairs_has(cookie_jar, "NMTID") ? "yes" : "no", refresh_token[0] ? "yes" : "no",
+			refresh_token[0] ? strlen(refresh_token) : (size_t)0);
 	if (code == 800) {
 		api_done(body, &doc);
 		return NETEASE_LOGIN_EXPIRED;
@@ -1099,8 +1108,14 @@ netease_login_state_t netease_login_poll(const char *key) {
 			cookie_value(json_cookie, "__csrf", found_csrf, sizeof(found_csrf));
 		}
 	}
+	if (!found_music[0] && refresh_token[0]) {
+		// The header token is what the MUSIC_U cookie would have carried.
+		snprintf(found_music, sizeof(found_music), "%s", refresh_token);
+		fprintf(stderr, "netease: QR poll 803, using x-refresh-token as MUSIC_U (%zu chars)\n",
+				strlen(found_music));
+	}
 	if (!found_music[0]) {
-		fprintf(stderr, "netease: QR poll 803 but no MUSIC_U in Set-Cookie or body\n");
+		fprintf(stderr, "netease: QR poll 803 but no MUSIC_U in Set-Cookie, body or x-refresh-token\n");
 		set_error("登录成功但没有收到会话，请重试");
 		api_done(body, &doc);
 		return NETEASE_LOGIN_ERROR;
