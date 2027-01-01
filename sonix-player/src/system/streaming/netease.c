@@ -43,6 +43,10 @@ static char login_sdevice[64];
 // 320 kbps (true) or 128 kbps (false). Set from the settings stored in the
 // config file; a 320 kbps request falls back to 128 kbps per track.
 static bool quality_hq;
+// True once the account check finds that the plain web API will not take this
+// session but the interface3 EAPI route does; the signed-in calls then go
+// through EAPI as well. Kept per run beside the session.
+static bool session_use_eapi;
 // 我喜欢的音乐 ids, loaded on first use for the like toggle.
 static long long liked_ids[NETEASE_MAX_LIKED];
 static int liked_count;
@@ -143,6 +147,7 @@ void netease_logout(void) {
 	cookie_jar[0] = '\0';
 	liked_loaded = false;
 	liked_count = 0;
+	session_use_eapi = false;
 	char path[600];
 	session_path(path, sizeof(path));
 	if (path[0]) {
@@ -374,7 +379,7 @@ static bool api_post_form(const char *path, const char *form, char **body, json_
 //
 // sent as the form field `params`. The key is the one the desktop client uses.
 static bool eapi_params(const char *api_path, const char *payload, char *out, size_t out_size) {
-	char input[1200];
+	char input[4096];
 	int n = snprintf(input, sizeof(input), "nobody%suse%smd5forencrypt", api_path, payload);
 	if (n <= 0 || (size_t)n >= sizeof(input)) {
 		set_error("登录请求太长");
@@ -383,13 +388,13 @@ static bool eapi_params(const char *api_path, const char *payload, char *out, si
 	char digest[MD5_HEX_LEN];
 	md5_hex(input, (size_t)n, digest);
 
-	char plain[1200];
+	char plain[4096];
 	n = snprintf(plain, sizeof(plain), "%s-36cd479b6b5-%s-36cd479b6b5-%s", api_path, payload, digest);
 	if (n <= 0 || (size_t)n >= sizeof(plain)) {
 		set_error("登录请求太长");
 		return false;
 	}
-	unsigned char encrypted[1216];
+	unsigned char encrypted[4128];
 	static const unsigned char AES_KEY[16] = {'e', '8', '2', 'c', 'k', 'e', 'n', 'h',
 											  '8', 'd', 'i', 'c', 'h', 'e', 'n', '8'};
 	size_t enc_len = aes128_ecb_encrypt_pkcs7(AES_KEY, (const unsigned char *)plain, (size_t)n, encrypted,
@@ -415,7 +420,7 @@ static bool eapi_params(const char *api_path, const char *payload, char *out, si
 
 static bool eapi_post(const char *api_path, const char *payload, char **body, json_doc_t *doc, int *status_out) {
 	clear_error();
-	char form[2400];
+	char form[8300];
 	if (!eapi_params(api_path, payload, form, sizeof(form))) {
 		return false;
 	}
@@ -424,7 +429,7 @@ static bool eapi_post(const char *api_path, const char *payload, char **body, js
 	// The session is kept in music_u/csrf rather than in cookie_jar (the jar
 	// is per run), so EAPI calls made after a restart have to put it back on
 	// the wire here -- otherwise a signed-in account looks anonymous.
-	char cookies[1900];
+	char cookies[2400];
 	snprintf(cookies, sizeof(cookies), "os=pc; appver=; osver=; deviceId=pyncm!");
 	size_t used = strlen(cookies);
 	if (cookie_jar[0] && used + 2 + strlen(cookie_jar) < sizeof(cookies)) {
@@ -442,7 +447,7 @@ static bool eapi_post(const char *api_path, const char *payload, char **body, js
 			snprintf(cookies + used, sizeof(cookies) - used, "; __csrf=%s", csrf);
 		}
 	}
-	char headers[2400];
+	char headers[2700];
 	snprintf(headers, sizeof(headers), "Cookie: %s\r\nReferer: https://music.163.com/\r\n", cookies);
 	http_req_t req = {
 		.method = "POST",
@@ -471,6 +476,16 @@ static bool eapi_post(const char *api_path, const char *payload, char **body, js
 		return false;
 	}
 	return true;
+}
+
+// The `header` member of a signed-in EAPI call: the login header's fields plus
+// the session, which some EAPI routes read from there rather than from the
+// Cookie line. Already escaped for embedding as a JSON string.
+static void eapi_session_header(char *out, size_t size) {
+	snprintf(out, size,
+			 "{\\\"os\\\":\\\"pc\\\",\\\"appver\\\":\\\"\\\",\\\"osver\\\":\\\"\\\",\\\"deviceId\\\":\\\"pyncm!\\\",\\\"MUSIC_U\\\":"
+			 "\\\"%s\\\",\\\"__csrf\\\":\\\"%s\\\"}",
+			 music_u, csrf);
 }
 
 static void note_api_message(const json_doc_t *doc, int root, long code);
@@ -674,13 +689,23 @@ int netease_recommend(netease_track_t *out, int max) {
 	// fall through to the public picks and never looked personal); current
 	// clients call v3, which returns data.dailySongs.
 	if (netease_logged_in()) {
-		char path[256];
-		snprintf(path, sizeof(path), "/api/v3/discovery/recommend/songs?timestamp=%lld",
-				 (long long)time(NULL) * 1000LL);
 		char *body = NULL;
 		json_doc_t doc;
 		int status = 0;
-		if (api_get(path, &body, &doc, &status)) {
+		bool fetched = false;
+		if (session_use_eapi) {
+			char hdr[2300];
+			eapi_session_header(hdr, sizeof(hdr));
+			char payload[2500];
+			snprintf(payload, sizeof(payload), "{\"header\":\"%s\"}", hdr);
+			fetched = eapi_post("/api/v3/discovery/recommend/songs", payload, &body, &doc, &status);
+		} else {
+			char path[256];
+			snprintf(path, sizeof(path), "/api/v3/discovery/recommend/songs?timestamp=%lld",
+					 (long long)time(NULL) * 1000LL);
+			fetched = api_get(path, &body, &doc, &status);
+		}
+		if (fetched) {
 			int root = json_root(&doc);
 			long code = json_obj_long(&doc, root, "code", 200);
 			int songs = -1;
@@ -920,12 +945,23 @@ int netease_user_playlists(netease_playlist_t *out, int max) {
 	if (max > NETEASE_MAX_PLAYLISTS) {
 		max = NETEASE_MAX_PLAYLISTS;
 	}
-	char path[256];
-	snprintf(path, sizeof(path), "/api/user/playlist?uid=%s&limit=%d&offset=0", user_id, max);
 	char *body = NULL;
 	json_doc_t doc;
 	int status = 0;
-	if (!api_get(path, &body, &doc, &status)) {
+	bool fetched = false;
+	if (session_use_eapi) {
+		char hdr[2300];
+		eapi_session_header(hdr, sizeof(hdr));
+		char payload[2800];
+		snprintf(payload, sizeof(payload),
+				 "{\"uid\":\"%s\",\"offset\":\"0\",\"limit\":\"%d\",\"includeVideo\":true,\"header\":\"%s\"}", user_id, max, hdr);
+		fetched = eapi_post("/api/user/playlist", payload, &body, &doc, &status);
+	} else {
+		char path[256];
+		snprintf(path, sizeof(path), "/api/user/playlist?uid=%s&limit=%d&offset=0", user_id, max);
+		fetched = api_get(path, &body, &doc, &status);
+	}
+	if (!fetched) {
 		return -1;
 	}
 	int root = json_root(&doc);
@@ -1006,12 +1042,22 @@ static bool load_liked_ids(void) {
 	if (!netease_logged_in() || !user_id[0]) {
 		return false;
 	}
-	char path[256];
-	snprintf(path, sizeof(path), "/api/song/like/get?uid=%s&csrf_token=%s", user_id, csrf);
 	char *body = NULL;
 	json_doc_t doc;
 	int status = 0;
-	if (!api_get(path, &body, &doc, &status)) {
+	bool fetched = false;
+	if (session_use_eapi) {
+		char hdr[2300];
+		eapi_session_header(hdr, sizeof(hdr));
+		char payload[2800];
+		snprintf(payload, sizeof(payload), "{\"uid\":\"%s\",\"header\":\"%s\"}", user_id, hdr);
+		fetched = eapi_post("/api/song/like/get", payload, &body, &doc, &status);
+	} else {
+		char path[256];
+		snprintf(path, sizeof(path), "/api/song/like/get?uid=%s&csrf_token=%s", user_id, csrf);
+		fetched = api_get(path, &body, &doc, &status);
+	}
+	if (!fetched) {
 		return false;
 	}
 	int root = json_root(&doc);
@@ -1056,12 +1102,23 @@ int netease_toggle_like(long long id) {
 		}
 	}
 	bool target = !liked;
-	char form[256];
-	snprintf(form, sizeof(form), "trackId=%lld&like=%s&csrf_token=%s", id, target ? "true" : "false", csrf);
+	bool fetched = false;
 	char *body = NULL;
 	json_doc_t doc;
 	int status = 0;
-	if (!api_post_form("/api/song/like", form, &body, &doc, &status)) {
+	if (session_use_eapi) {
+		char hdr[2300];
+		eapi_session_header(hdr, sizeof(hdr));
+		char payload[2800];
+		snprintf(payload, sizeof(payload), "{\"trackId\":%lld,\"like\":%s,\"header\":\"%s\"}", id,
+				 target ? "true" : "false", hdr);
+		fetched = eapi_post("/api/song/like", payload, &body, &doc, &status);
+	} else {
+		char form[256];
+		snprintf(form, sizeof(form), "trackId=%lld&like=%s&csrf_token=%s", id, target ? "true" : "false", csrf);
+		fetched = api_post_form("/api/song/like", form, &body, &doc, &status);
+	}
+	if (!fetched) {
 		return -1;
 	}
 	int root = json_root(&doc);
@@ -1284,56 +1341,79 @@ bool netease_login_begin(char *key, size_t key_size) {
 }
 
 // Clears the session in memory and on the card, leaving `why` as the error.
-static void drop_session(const char *why) {
-	music_u[0] = '\0';
-	csrf[0] = '\0';
-	user_id[0] = '\0';
-	display_name[0] = '\0';
-	cookie_jar[0] = '\0';
-	liked_loaded = false;
-	liked_count = 0;
-	char path[600];
-	session_path(path, sizeof(path));
-	if (path[0]) {
-		remove(path);
+static bool account_parse(const json_doc_t *doc, int root, char *name, size_t name_size, long long *uid_out) {
+	int profile = json_get(doc, root, "profile");
+	long long uid = profile >= 0 ? json_obj_llong(doc, profile, "userId", 0) : 0;
+	if (uid <= 0) {
+		return false;
 	}
-	set_error(why);
-	fprintf(stderr, "netease: session dropped (%s)\n", why ? why : "");
+	*uid_out = uid;
+	name[0] = '\0';
+	json_obj_str(doc, profile, "nickname", name, name_size);
+	return true;
 }
 
 bool netease_refresh_profile(void) {
-	char *body = NULL;
-	json_doc_t doc;
-	int status = 0;
-	if (!api_get("/api/w/nuser/account/get", &body, &doc, &status)) {
+	if (!netease_logged_in()) {
+		set_error("请先登录网易云");
 		return false;
 	}
-	int root = json_root(&doc);
-	long code = json_obj_long(&doc, root, "code", 200);
-	if (code != 200) {
-		note_api_message(&doc, root, code);
-		api_done(body, &doc);
-		return false;
-	}
-	// The account endpoint answers code 200 with profile:null when the cookie
-	// is no longer a session -- that is an expired login, not a network
-	// problem, and the saved session has to go or every later request keeps
-	// pretending to be signed in.
-	int profile = json_get(&doc, root, "profile");
-	long long uid = profile >= 0 ? json_obj_llong(&doc, profile, "userId", 0) : 0;
 	char name[128] = "";
-	if (uid > 0) {
-		json_obj_str(&doc, profile, "nickname", name, sizeof(name));
+	long long uid = 0;
+
+	// 1) The plain web API, the way every other call goes out.
+	{
+		char *body = NULL;
+		json_doc_t doc;
+		int status = 0;
+		if (api_get("/api/w/nuser/account/get", &body, &doc, &status)) {
+			int root = json_root(&doc);
+			long code = json_obj_long(&doc, root, "code", 200);
+			bool got = code == 200 && account_parse(&doc, root, name, sizeof(name), &uid);
+			fprintf(stderr, "netease: account via plain: code=%ld profile=%s\n", code, got ? "yes" : "no");
+			api_done(body, &doc);
+			if (got) {
+				session_use_eapi = false;
+			}
+		} else {
+			fprintf(stderr, "netease: account via plain failed: %s\n", netease_last_error());
+		}
+	}
+	// 2) EAPI on interface3, the channel the QR login itself used, with the
+	// session in both the Cookie line and the header. A session minted by the
+	// QR login is not always accepted on the plain web route.
+	if (uid <= 0) {
+		char hdr[2300];
+		eapi_session_header(hdr, sizeof(hdr));
+		char payload[2500];
+		snprintf(payload, sizeof(payload), "{\"header\":\"%s\"}", hdr);
+		char *body = NULL;
+		json_doc_t doc;
+		int status = 0;
+		if (eapi_post("/api/w/nuser/account/get", payload, &body, &doc, &status)) {
+			int root = json_root(&doc);
+			long code = json_obj_long(&doc, root, "code", 200);
+			bool got = code == 200 && account_parse(&doc, root, name, sizeof(name), &uid);
+			fprintf(stderr, "netease: account via eapi: code=%ld profile=%s\n", code, got ? "yes" : "no");
+			api_done(body, &doc);
+			if (got) {
+				session_use_eapi = true;
+			}
+		} else {
+			fprintf(stderr, "netease: account via eapi failed: %s\n", netease_last_error());
+		}
 	}
 	if (uid <= 0) {
-		api_done(body, &doc);
-		drop_session("登录已过期，请重新扫码");
+		// Neither channel confirmed the account. Keep the saved credential: an
+		// unreachable server or a changed reply must never throw away a login
+		// that may still work for the endpoints that matter.
+		fprintf(stderr, "netease: account not confirmed; session kept\n");
+		set_error("网易云账号未确认");
 		return false;
 	}
 	snprintf(user_id, sizeof(user_id), "%lld", uid);
 	snprintf(display_name, sizeof(display_name), "%s", name);
 	save_session();
-	api_done(body, &doc);
 	return true;
 }
 
@@ -1343,54 +1423,8 @@ bool netease_session_check(void) {
 		set_error("请先登录网易云");
 		return false;
 	}
-	// Best-effort renewal first: ask the token endpoint for a fresher
-	// credential. Any failure here is only logged -- whether the session still
-	// counts is decided by the account request at the end.
-	char *body = NULL;
-	json_doc_t doc;
-	int status = 0;
-	if (eapi_post("/api/login/token/refresh", "{}", &body, &doc, &status)) {
-		int root = json_root(&doc);
-		long code = json_obj_long(&doc, root, "code", 0);
-		char fresh_music[sizeof(music_u)] = "";
-		char fresh_csrf[sizeof(csrf)] = "";
-		if (code == 200) {
-			char jar[1536];
-			snprintf(jar, sizeof(jar), "%s", http_last_set_cookie());
-			const char *rt = http_last_refresh_token();
-			if (!cookie_value(jar, "MUSIC_U", fresh_music, sizeof(fresh_music)) && rt && rt[0] &&
-				strlen(rt) < sizeof(fresh_music)) {
-				snprintf(fresh_music, sizeof(fresh_music), "%s", rt);
-			}
-			cookie_value(jar, "__csrf", fresh_csrf, sizeof(fresh_csrf));
-			if (!fresh_music[0]) {
-				char json_cookie[1536] = "";
-				if (json_obj_str(&doc, root, "cookie", json_cookie, sizeof(json_cookie))) {
-					cookie_value(json_cookie, "MUSIC_U", fresh_music, sizeof(fresh_music));
-					cookie_value(json_cookie, "__csrf", fresh_csrf, sizeof(fresh_csrf));
-				}
-			}
-		}
-		fprintf(stderr, "netease: token refresh code=%ld new credential=%s\n", code,
-				fresh_music[0] ? "yes" : "no");
-		api_done(body, &doc);
-		if (fresh_music[0] && strcmp(fresh_music, music_u) != 0) {
-			snprintf(music_u, sizeof(music_u), "%s", fresh_music);
-			csrf[0] = '\0';
-			if (fresh_csrf[0]) {
-				snprintf(csrf, sizeof(csrf), "%s", fresh_csrf);
-			}
-			// The jar still carries the token this one replaces; start it over
-			// so no request keeps sending the old one.
-			cookie_jar[0] = '\0';
-			cookie_jar_add_pair("MUSIC_U", music_u);
-			cookie_jar_add_pair("__csrf", csrf);
-			save_session();
-		}
-	} else {
-		fprintf(stderr, "netease: token refresh failed: %s\n", netease_last_error());
-		clear_error();
-	}
+	// Only the account check: a session that cannot be confirmed is kept, not
+	// dropped (see netease_refresh_profile).
 	return netease_refresh_profile();
 }
 
@@ -1490,6 +1524,7 @@ netease_login_state_t netease_login_poll(const char *key) {
 	snprintf(csrf, sizeof(csrf), "%s", found_csrf);
 	liked_loaded = false;
 	liked_count = 0;
+	session_use_eapi = false;
 	cookie_jar_add_pair("MUSIC_U", music_u);
 	cookie_jar_add_pair("__csrf", csrf);
 	save_session();
