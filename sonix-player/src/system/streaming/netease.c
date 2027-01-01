@@ -1227,6 +1227,13 @@ static bool song_url_level(long long id, int level, char *url, size_t url_size, 
 	char answered[24] = "";
 	json_obj_str(&doc, item, "url", found, sizeof(found));
 	json_obj_str(&doc, item, "type", kind, sizeof(kind));
+	// The server says "FLAC" in capitals for the lossless levels and "mp3" in
+	// lower case for the rest; everything here compares the lower-case form.
+	for (char *p = kind; *p; p++) {
+		if (*p >= 'A' && *p <= 'Z') {
+			*p = (char)(*p - 'A' + 'a');
+		}
+	}
 	json_obj_str(&doc, item, "level", answered, sizeof(answered));
 	if (br_out) {
 		*br_out = json_obj_long(&doc, item, "br", 0);
