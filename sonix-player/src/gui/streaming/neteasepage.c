@@ -1054,8 +1054,17 @@ static void open_playlists_cb(lv_event_t *e) {
 
 static void refresh_quality_label(void) {
 	if (quality_value) {
-		lv_label_set_text(quality_value, netease_quality_hq() ? "较高 320k" : "标准 128k");
+		lv_label_set_text(quality_value, netease_quality_label(netease_quality_index()));
 	}
+}
+
+// Applies a quality everywhere it is used: the URL request, the cache file
+// name (so no track is played back at the quality of another setting) and the
+// config file. Takes effect from the next song fetched; whatever is already
+// playing keeps its own file.
+static void apply_quality(int index) {
+	netease_set_quality_index(index);
+	neteasecache_set_variant(netease_quality_tag(netease_quality_index()));
 }
 
 static void quality_row_cb(lv_event_t *e) {
@@ -1063,12 +1072,14 @@ static void quality_row_cb(lv_event_t *e) {
 	if (switcher_back_drag_active()) {
 		return;
 	}
-	bool hq = !netease_quality_hq();
-	netease_set_quality(hq);
-	config_set_bool("netease", "hq", hq);
+	int next = (netease_quality_index() + 1) % NETEASE_QUALITY_COUNT;
+	apply_quality(next);
+	config_set_int("netease", "quality", next);
 	config_save();
 	refresh_quality_label();
-	toast_plain(hq ? "音质：较高 320k" : "音质：标准 128k");
+	char text[64];
+	snprintf(text, sizeof(text), "音质：%s", netease_quality_label(next));
+	toast_plain(text);
 }
 
 // Once per run, when the NetEase home first appears: let the token endpoint
@@ -1275,7 +1286,16 @@ static void build_charts_page(gui_config_t *cfg) {
 }
 
 void neteasepage_init(gui_config_t *cfg) {
-	netease_set_quality(config_get_bool("netease", "hq", false));
+	// "quality" is the ladder index. Older builds stored only "hq" (standard or
+	// 320k), so that decides for a config that has no index yet; a fresh install
+	// starts at 320k, where the old default was 128k.
+	long quality = config_get_int("netease", "quality", -1);
+	if (quality < 0) {
+		quality = config_get_bool("netease", "hq", true) ? 2 : 0;
+		config_set_int("netease", "quality", quality);
+		config_save();
+	}
+	apply_quality((int)quality);
 	netease_screen = lv_obj_create(NULL);
 	lv_obj_add_style(netease_screen, &theme_style_screen, 0);
 	lv_obj_t *home = settingsrow_page(netease_screen, cfg, "网易云音乐");

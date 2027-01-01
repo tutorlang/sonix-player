@@ -3199,6 +3199,10 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 					filepath);
 		}
 		usleep(DECODER_GROW_RETRY_MS * 1000);
+		// And read the header again: a streamed FLAC arrives in a cache file
+		// named .mp3, and until its first bytes are down there was nothing to
+		// recognise it by, so the format settled on the name alone.
+		format = decode_detect_format(filepath);
 		dec = decoder_open(filepath, format);
 	}
 

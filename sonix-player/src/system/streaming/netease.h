@@ -105,10 +105,25 @@ bool netease_refresh_profile(void);
 // the server no longer recognises is cleared.
 bool netease_session_check(void);
 
-// 128 kbps is the default; true asks for 320 kbps and falls back to 128 kbps
-// for tracks the server has no high-bitrate URL for.
-void netease_set_quality(bool hq);
-bool netease_quality_hq(void);
+// The quality ladder, in the server's own level names, lowest first:
+// standard (128k), higher (192k), exhigh (320k), lossless (FLAC), hires
+// (FLAC, above CD) and jymaster (the top tier the account can reach). The
+// server downgrades a request by itself when the account or the track has
+// nothing better; netease_song_url() steps further down when a level returns
+// no URL at all. The cache keys its files on the level's tag, so changing the
+// setting never plays a file fetched at another quality.
+#define NETEASE_QUALITY_COUNT 6
+// The level strings the API takes: standard, higher, exhigh, lossless, hires,
+// jymaster ("" for an index out of range).
+const char *netease_quality_level(int index);
+// The short label for the settings row and toasts.
+const char *netease_quality_label(int index);
+// The cache tag for the level.
+const char *netease_quality_tag(int index);
+// Clamps out-of-range values to the ladder. Callers that own the cache key
+// also pass netease_quality_tag() to neteasecache_set_variant().
+void netease_set_quality_index(int index);
+int netease_quality_index(void);
 
 typedef struct {
 	long long id;

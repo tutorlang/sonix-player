@@ -19,6 +19,13 @@
 #define ACTIVE_MAX 8
 
 static char cache_dir[512];
+// The quality a song was fetched at, part of its file name: <id>.<tag>.mp3.
+// The bytes of a 128k MP3 and a FLAC of the same song are not interchangeable,
+// so the cache must not hand a lower one over to a higher setting (or the
+// reverse) -- the tag makes each quality its own file. Empty until the GUI has
+// read its setting, which keeps the plain <id>.mp3 of older builds valid for
+// the standard level.
+static char cache_variant[16];
 static __thread char last_error[192];
 
 static void set_error(const char *what) { snprintf(last_error, sizeof(last_error), "%s", what ? what : ""); }
@@ -117,6 +124,22 @@ void neteasecache_set_root(const char *sd_root) {
 
 bool neteasecache_ready(void) { return cache_dir[0] != '\0'; }
 
+void neteasecache_set_variant(const char *tag) {
+	cache_variant[0] = '\0';
+	if (!tag) {
+		return;
+	}
+	// Only what can safely travel in a file name: the tags are ASCII, but a
+	// stray value must never reach a path.
+	size_t n = 0;
+	for (const char *p = tag; *p && n + 1 < sizeof(cache_variant); p++) {
+		if ((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '-') {
+			cache_variant[n++] = *p;
+		}
+	}
+	cache_variant[n] = '\0';
+}
+
 const char *neteasecache_dir(void) { return cache_dir[0] ? cache_dir : NULL; }
 
 bool neteasecache_owns(const char *path) {
@@ -135,7 +158,11 @@ static void cache_path(long long id, char *out, size_t size) {
 		out[0] = '\0';
 		return;
 	}
-	snprintf(out, size, "%.400s/%lld.mp3", cache_dir, id);
+	if (cache_variant[0]) {
+		snprintf(out, size, "%.400s/%lld.%s.mp3", cache_dir, id, cache_variant);
+	} else {
+		snprintf(out, size, "%.400s/%lld.mp3", cache_dir, id);
+	}
 }
 
 bool neteasecache_path_for(long long id, char *out, size_t size) {

@@ -7,7 +7,8 @@
 #include "src/system/streaming/netease.h"
 
 // NetEase tracks downloaded to the card and played while they arrive.
-// The file name is the song id plus .mp3; the container inside may be MP3 or
+// The file name is the song id, the quality tag and .mp3 (<id>.<tag>.mp3, or
+// the plain <id>.mp3 before a tag was set); the container inside may be MP3 or
 // FLAC (the decoder looks at the bytes, not the extension). Beside it go
 // <file>.tags (metadata), <stem>.lrc (lyrics) and <stem>.jpg (cover), which the
 // normal metadata, lyrics and cover readers already understand. A <file>.done
@@ -18,6 +19,10 @@
 #define NETEASECACHE_MAX_BYTES (512L * 1024L * 1024L)
 
 void neteasecache_set_root(const char *sd_root);
+// The quality tag (netease_quality_tag()) every cache file name carries from
+// now on; empty keeps the plain <id>.mp3. Set it before anything asks for a
+// path, and again whenever the setting changes.
+void neteasecache_set_variant(const char *tag);
 bool neteasecache_ready(void);
 const char *neteasecache_dir(void);
 bool neteasecache_owns(const char *path);

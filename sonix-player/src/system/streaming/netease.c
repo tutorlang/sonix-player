@@ -42,7 +42,6 @@ static char login_chain_id[128];
 static char login_sdevice[64];
 // 320 kbps (true) or 128 kbps (false). Set from the settings stored in the
 // config file; a 320 kbps request falls back to 128 kbps per track.
-static bool quality_hq;
 // True once the account check finds that the plain web API will not take this
 // session but the interface3 EAPI route does; the signed-in calls then go
 // through EAPI as well. Kept per run beside the session.
@@ -1153,14 +1152,60 @@ static void upgrade_audio_scheme(const char *url, char *out, size_t size) {
 	}
 }
 
-static bool song_url_at(long long id, long br, char *url, size_t url_size, char *type, size_t type_size) {
+typedef struct {
+	const char *level; // what the API calls it
+	const char *label; // what the settings row shows
+	const char *tag;   // what the cache file carries
+} quality_level_t;
+
+static const quality_level_t quality_levels[NETEASE_QUALITY_COUNT] = {
+	{"standard", "标准 128k", "128"},
+	{"higher", "较高 192k", "192"},
+	{"exhigh", "极高 320k", "320"},
+	{"lossless", "无损 FLAC", "lossless"},
+	{"hires", "Hi-Res", "hires"},
+	{"jymaster", "超清母带", "master"},
+};
+
+// 320 kbps unless the settings say otherwise: the two levels above it need an
+// account that has them, and the server then downgrades by itself.
+static int quality_index = 2;
+
+static bool quality_valid(int index) { return index >= 0 && index < NETEASE_QUALITY_COUNT; }
+
+const char *netease_quality_level(int index) { return quality_valid(index) ? quality_levels[index].level : ""; }
+const char *netease_quality_label(int index) { return quality_valid(index) ? quality_levels[index].label : ""; }
+const char *netease_quality_tag(int index) { return quality_valid(index) ? quality_levels[index].tag : ""; }
+
+void netease_set_quality_index(int index) {
+	if (index < 0) {
+		index = 0;
+	}
+	if (index >= NETEASE_QUALITY_COUNT) {
+		index = NETEASE_QUALITY_COUNT - 1;
+	}
+	quality_index = index;
+}
+
+int netease_quality_index(void) { return quality_index; }
+
+// One level, one request. `served` receives the level the server actually
+// answered with: asking for lossless without the entitlement comes back as
+// exhigh (or lower) with a URL rather than an error, and logging the
+// difference is what makes a "why is this not FLAC" report answerable.
+static bool song_url_level(long long id, int level, char *url, size_t url_size, char *type, size_t type_size,
+						   char *served, size_t served_size, long *br_out) {
 	clear_error();
 	if (id <= 0 || !url || url_size == 0) {
 		set_error("无效的歌曲");
 		return false;
 	}
+	if (served && served_size) {
+		served[0] = '\0';
+	}
 	char path[256];
-	snprintf(path, sizeof(path), "/api/song/enhance/player/url?ids=%%5B%lld%%5D&br=%ld", id, br);
+	snprintf(path, sizeof(path), "/api/song/enhance/player/url/v1?ids=%%5B%lld%%5D&level=%s&encodeType=%s", id,
+			 quality_levels[level].level, level >= 3 ? "flac" : "mp3");
 
 	char *body = NULL;
 	json_doc_t doc;
@@ -1179,8 +1224,13 @@ static bool song_url_at(long long id, long br, char *url, size_t url_size, char 
 	long code = json_obj_long(&doc, item, "code", 0);
 	char found[NETEASE_URL_MAX] = "";
 	char kind[16] = "";
+	char answered[24] = "";
 	json_obj_str(&doc, item, "url", found, sizeof(found));
 	json_obj_str(&doc, item, "type", kind, sizeof(kind));
+	json_obj_str(&doc, item, "level", answered, sizeof(answered));
+	if (br_out) {
+		*br_out = json_obj_long(&doc, item, "br", 0);
+	}
 	int trial = json_get(&doc, item, "freeTrialInfo");
 	bool trial_only = trial >= 0 && trial < doc.count && doc.toks[trial].type != JSON_NULL;
 	if (code != 200 || !found[0]) {
@@ -1210,12 +1260,12 @@ static bool song_url_at(long long id, long br, char *url, size_t url_size, char 
 	if (type && type_size) {
 		snprintf(type, type_size, "%s", kind);
 	}
+	if (served && served_size) {
+		snprintf(served, served_size, "%s", answered);
+	}
 	api_done(body, &doc);
 	return true;
 }
-
-void netease_set_quality(bool hq) { quality_hq = hq; }
-bool netease_quality_hq(void) { return quality_hq; }
 
 bool netease_song_url(long long id, char *url, size_t url_size, char *type, size_t type_size) {
 	clear_error();
@@ -1223,21 +1273,37 @@ bool netease_song_url(long long id, char *url, size_t url_size, char *type, size
 		set_error("无效的歌曲");
 		return false;
 	}
-	long br = quality_hq ? 320000 : 128000;
-	if (song_url_at(id, br, url, url_size, type, type_size)) {
-		return true;
+	int want = quality_index;
+	// A level is a request, not a promise. The server usually answers a lower
+	// level with that level's URL, but when it has no URL at all (a trial-only
+	// track above 128k, a tier the account cannot reach) each rung below is
+	// tried, down to standard. Whatever plays is logged with what was asked,
+	// so the log says whether the account was refused or the track is short.
+	for (int level = want; level >= 0; level--) {
+		char served[24] = "";
+		long br = 0;
+		if (song_url_level(id, level, url, url_size, type, type_size, served, sizeof(served), &br)) {
+			const char *kind = (type && type_size && type[0]) ? type : "-";
+			if (level < want) {
+				fprintf(stderr, "netease: %lld wanted %s, none to be had (%s); playing %s (%s %ld bps)\n", id,
+						quality_levels[want].level, netease_last_error(), quality_levels[level].level, kind, br);
+			} else if (served[0] && strcmp(served, quality_levels[want].level) != 0) {
+				fprintf(stderr, "netease: %lld asked %s, server gave %s (%s %ld bps)\n", id,
+						quality_levels[want].level, served, kind, br);
+			} else {
+				fprintf(stderr, "netease: %lld playing %s (%s %ld bps)\n", id, quality_levels[level].level, kind, br);
+			}
+			return true;
+		}
+		if (level > 0) {
+			fprintf(stderr, "netease: %lld %s: %s\n", id, quality_levels[level].level, netease_last_error());
+			url[0] = '\0';
+			if (type && type_size) {
+				type[0] = '\0';
+			}
+		}
 	}
-	if (br == 128000) {
-		return false;
-	}
-	// 320 kbps is a request, not a promise: tracks the server only has at a
-	// lower bitrate come back without a URL, and then 128 kbps is tried.
-	fprintf(stderr, "netease: no %ld bps source for %lld (%s), trying 128000\n", br, id, netease_last_error());
-	url[0] = '\0';
-	if (type && type_size) {
-		type[0] = '\0';
-	}
-	return song_url_at(id, 128000, url, url_size, type, type_size);
+	return false;
 }
 
 bool netease_song_cover(long long id, char *out, size_t size) {
