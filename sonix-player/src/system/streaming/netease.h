@@ -24,6 +24,9 @@
 // the endpoint takes, so searching is a single request and does not burst it
 // into answering 操作频繁.
 #define NETEASE_SEARCH_LIMIT 100
+// How many songs one page of a list carries: a hundred is what a single
+// request of the search, artist and song/detail endpoints takes.
+#define NETEASE_PAGE_SIZE 100
 #define NETEASE_MAX_CHARTS 70
 #define NETEASE_MAX_PLAYLISTS 200
 #define NETEASE_MAX_LIKED 5000
@@ -101,6 +104,17 @@ int netease_album_songs(long long album, netease_track_t *out, int max);
 // uploaded, which plays at the bitrate of the uploaded file -- the one place a
 // free account hears FLAC. Needs a signed-in session; -1 with the reason set.
 int netease_cloud_songs(netease_track_t *out, int max);
+
+// One page of the same lists, for the pages that fetch as the user scrolls:
+// `offset` songs in, at most `max` (a hundred is one request). Returns how many
+// were written; fewer than `max` means the list has ended. -1 with
+// netease_last_error() on failure. The full-list functions above read the same
+// lists from the start to the end.
+int netease_search_page(const char *query, int offset, netease_track_t *out, int max);
+int netease_artist_songs_page(long long artist, int offset, netease_track_t *out, int max);
+int netease_playlist_songs_page(long long playlist, int offset, netease_track_t *out, int max);
+int netease_liked_songs_page(int offset, netease_track_t *out, int max);
+int netease_cloud_songs_page(int offset, netease_track_t *out, int max);
 
 // Daily recommendations. With a signed-in session this asks for the day's
 // personal list; without one it falls back to the public new-song picks so the

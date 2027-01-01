@@ -41,9 +41,6 @@
 // are written beside the file as sidecars, so the player's own lyrics and
 // cover readers work unchanged.
 
-#define SEARCH_LIMIT 30
-// An artist's songs: one page of the site's own order, one request.
-#define ARTIST_SONG_LIMIT 100
 #define LOGIN_LIFETIME_SECS 300
 #define LOGIN_POLL_EVERY_SECS 2
 
@@ -145,6 +142,10 @@ typedef struct {
 	char title[96];
 	netease_track_t track;
 	int queue_index;
+	// A track list is read a page at a time: which page, how big, and what the
+	// list is (so the page after it can be asked for as the list is scrolled).
+	int offset;
+	int page;
 	char key[NETEASE_LOGIN_KEY_MAX];
 } job_t;
 
@@ -164,10 +165,30 @@ typedef struct {
 	int album_count;
 	char title[96];
 	int queue_index;
+	int offset;
+	int page;
 	char key[NETEASE_LOGIN_KEY_MAX];
 	netease_login_state_t login_state;
 	char path[640];
 } result_t;
+
+// The song list on screen is read a page at a time: the first page when it
+// opens, the next one when it is scrolled to its end (or when playback needs
+// the rest of it). list_source is what the list is, kept as the job that asked
+// for its first page so the following pages can ask for the same list again.
+#define LIST_PAGE 100
+
+static job_t list_source;
+static bool list_more;	  // the last page came back full: another may follow
+static bool list_loading; // a page is on its way
+static lv_obj_t *list_footer;
+static int play_after_fill = -1; // row tapped while the rest of the list loads
+
+static void play_now(int index);
+static void list_load_more(void);
+static void list_footer_rebuild(void);
+static void list_continue_after_append(void);
+static unsigned list_serial;
 
 // --- the worker -------------------------------------------------------------
 
@@ -191,6 +212,34 @@ static unsigned submit_job(const job_t *job) {
 
 static void result_cb(void *user);
 
+// How many songs a page may ask for: never more than one request carries.
+static int page_of(const job_t *job) {
+	int page = job->page > 0 ? job->page : LIST_PAGE;
+	if (page > NETEASE_PAGE_SIZE) {
+		page = NETEASE_PAGE_SIZE;
+	}
+	return page;
+}
+
+// One page of a list: `source` is the job that asks for the list, `offset`
+// songs in.
+static unsigned submit_page(const job_t *source, int offset) {
+	job_t job = *source;
+	job.offset = offset;
+	job.page = LIST_PAGE;
+	return submit_job(&job);
+}
+
+// Opens a track list with its first page: the caller has filled in `source`
+// (its kind and whatever that kind needs) and the list is shown when the page
+// arrives. The pages after it follow as the list is scrolled.
+static unsigned list_open(const job_t *source) {
+	list_source = *source;
+	list_more = false;
+	list_loading = true;
+	return submit_page(source, 0);
+}
+
 static void *worker_main(void *arg) {
 	(void)arg;
 	thread_be_background("netease");
@@ -213,7 +262,9 @@ static void *worker_main(void *arg) {
 
 		switch (job.kind) {
 		case JOB_SEARCH:
-			res->count = netease_search(job.query, res->tracks, NETEASE_SEARCH_LIMIT);
+			res->count = netease_search_page(job.query, job.offset, res->tracks, page_of(&job));
+			res->offset = job.offset;
+			res->page = page_of(&job);
 			if (res->count < 0) {
 				res->count = 0;
 				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
@@ -234,7 +285,9 @@ static void *worker_main(void *arg) {
 			}
 			break;
 		case JOB_CHART_SONGS:
-			res->count = netease_chart_songs(job.chart_id, res->tracks, NETEASE_MAX_TRACKS);
+			res->count = netease_playlist_songs_page(job.chart_id, job.offset, res->tracks, page_of(&job));
+			res->offset = job.offset;
+			res->page = page_of(&job);
 			snprintf(res->title, sizeof(res->title), "%s", job.chart_name);
 			if (res->count < 0) {
 				res->count = 0;
@@ -298,7 +351,9 @@ static void *worker_main(void *arg) {
 			}
 			break;
 		case JOB_LIKED:
-			res->count = netease_liked_songs(res->tracks, NETEASE_MAX_TRACKS);
+			res->count = netease_liked_songs_page(job.offset, res->tracks, page_of(&job));
+			res->offset = job.offset;
+			res->page = page_of(&job);
 			if (res->count < 0) {
 				res->count = 0;
 				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
@@ -312,7 +367,9 @@ static void *worker_main(void *arg) {
 			}
 			break;
 		case JOB_PLAYLIST_SONGS:
-			res->count = netease_playlist_songs(job.id, res->tracks, NETEASE_MAX_TRACKS);
+			res->count = netease_playlist_songs_page(job.id, job.offset, res->tracks, page_of(&job));
+			res->offset = job.offset;
+			res->page = page_of(&job);
 			snprintf(res->title, sizeof(res->title), "%s", job.title);
 			if (res->count < 0) {
 				res->count = 0;
@@ -348,7 +405,9 @@ static void *worker_main(void *arg) {
 			}
 			break;
 		case JOB_ARTIST_SONGS:
-			res->count = netease_artist_songs(job.id, res->tracks, ARTIST_SONG_LIMIT);
+			res->count = netease_artist_songs_page(job.id, job.offset, res->tracks, page_of(&job));
+			res->offset = job.offset;
+			res->page = page_of(&job);
 			snprintf(res->title, sizeof(res->title), "%s", job.title);
 			if (res->count < 0) {
 				res->count = 0;
@@ -364,7 +423,9 @@ static void *worker_main(void *arg) {
 			}
 			break;
 		case JOB_CLOUD:
-			res->count = netease_cloud_songs(res->tracks, NETEASE_MAX_TRACKS);
+			res->count = netease_cloud_songs_page(job.offset, res->tracks, page_of(&job));
+			res->offset = job.offset;
+			res->page = page_of(&job);
 			if (res->count < 0) {
 				res->count = 0;
 				snprintf(res->error, sizeof(res->error), "%s", netease_last_error());
@@ -485,12 +546,83 @@ static void make_row(int index) {
 	lv_obj_set_style_text_font(sub, &font_ui_18, 0);
 }
 
+// The line under the last row: whether another page is on its way, waiting for
+// the list to be scrolled, or whether this was the last of it.
+static void list_footer_update(void) {
+	if (!list_footer) {
+		return;
+	}
+	if (list_count == 0) {
+		lv_obj_set_hidden(list_footer, true);
+		return;
+	}
+	lv_obj_set_hidden(list_footer, false);
+	if (list_loading) {
+		lv_label_set_text(list_footer, "正在加载…");
+	} else if (list_count >= NETEASE_MAX_TRACKS) {
+		lv_label_set_text(list_footer, "已显示 500 首（列表上限）");
+	} else if (list_more) {
+		lv_label_set_text(list_footer, "继续上滑加载更多");
+	} else {
+		lv_label_set_text(list_footer, "已经到底了");
+	}
+}
+
+// It is the last child of the list, so it is made again whenever rows are added
+// under it.
+static void list_footer_rebuild(void) {
+	if (!list_container) {
+		return;
+	}
+	if (list_footer) {
+		lv_obj_delete(list_footer);
+		list_footer = NULL;
+	}
+	list_footer = lv_label_create(list_container);
+	lv_obj_set_width(list_footer, lv_pct(100));
+	lv_obj_set_style_text_align(list_footer, LV_TEXT_ALIGN_CENTER, 0);
+	lv_obj_add_style(list_footer, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(list_footer, &font_ui_18, 0);
+	lv_obj_set_style_pad_ver(list_footer, 14, 0);
+	list_footer_update();
+}
+
 static void fill_list(void) {
 	lv_obj_clean(list_container);
+	list_footer = NULL;
 	for (int i = 0; i < list_count; i++) {
 		make_row(i);
 	}
+	list_footer_rebuild();
 	lv_obj_set_hidden(list_empty, list_count != 0);
+}
+
+// Asks for the next page of the list on screen. Called when the list is
+// scrolled to its end, and again after each page while playback waits for the
+// whole list.
+static void list_load_more(void) {
+	if (!list_more || list_loading || list_count >= NETEASE_MAX_TRACKS) {
+		return;
+	}
+	if (list_source.kind == JOB_RECOMMEND || list_source.kind == JOB_ALBUM_SONGS) {
+		return; // those come whole in one answer
+	}
+	list_loading = true;
+	list_footer_update();
+	list_serial = submit_page(&list_source, list_count);
+}
+
+// A swipe down past the last row: the next page follows. LVGL reports the
+// scroll position after every step, so this fires as the end comes into view.
+static void list_scrolled_cb(lv_event_t *e) {
+	(void)e;
+	if (lv_screen_active() != list_screen) {
+		return;
+	}
+	if (lv_obj_get_scroll_bottom(list_container) > 60) {
+		return;
+	}
+	list_load_more();
 }
 
 static void show_track_result(const result_t *res, const char *title, const char *empty_text) {
@@ -501,6 +633,9 @@ static void show_track_result(const result_t *res, const char *title, const char
 	for (int i = 0; i < list_count; i++) {
 		list_tracks[i] = res->tracks[i];
 	}
+	// A page that came back full means the list may go on; a list that came
+	// whole (res->page is 0 for those) never does.
+	list_more = res->page > 0 && res->count >= res->page;
 	if (list_title) {
 		lv_label_set_text(list_title, title);
 	}
@@ -509,8 +644,49 @@ static void show_track_result(const result_t *res, const char *title, const char
 	switch_screen(list_screen);
 }
 
+// A page asked for while scrolling arrived: its rows are added under the ones
+// already there.
+static void append_track_result(const result_t *res) {
+	int old = list_count;
+	for (int i = 0; i < res->count && list_count < NETEASE_MAX_TRACKS; i++) {
+		list_tracks[list_count++] = res->tracks[i];
+	}
+	for (int i = old; i < list_count; i++) {
+		make_row(i);
+	}
+	list_more = res->page > 0 && res->count >= res->page && list_count < NETEASE_MAX_TRACKS;
+	list_footer_rebuild();
+	list_continue_after_append();
+}
+
+// A page of the list on screen arrived, either the first (which replaces what
+// is shown) or one asked for later (which is added under the rows).
+static void list_result(const result_t *res, const char *title, const char *empty_text) {
+	if (res->offset <= 0) {
+		toast_busy_end();
+		list_loading = false;
+		if (res->error[0]) {
+			list_more = false;
+			toast_error(res->error);
+			return;
+		}
+		show_track_result(res, title, empty_text);
+		return;
+	}
+	list_loading = false;
+	if (res->error[0]) {
+		list_more = false;
+		list_footer_rebuild();
+		if (play_after_fill >= 0) {
+			list_continue_after_append();
+		}
+		toast_error(res->error);
+		return;
+	}
+	append_track_result(res);
+}
+
 static bool play_pending;
-static unsigned list_serial;
 static unsigned pick_serial;
 static unsigned charts_serial;
 static unsigned playlists_serial;
@@ -594,7 +770,7 @@ static void chart_row_clicked_cb(lv_event_t *e) {
 	job.kind = JOB_CHART_SONGS;
 	job.chart_id = chart_list[index].id;
 	snprintf(job.chart_name, sizeof(job.chart_name), "%s", chart_list[index].name);
-	list_serial = submit_job(&job);
+	list_serial = list_open(&job);
 	toast_busy("正在加载榜单…");
 }
 
@@ -612,7 +788,7 @@ static void playlist_row_clicked_cb(lv_event_t *e) {
 	job.kind = JOB_PLAYLIST_SONGS;
 	job.id = account_playlist_list[index].id;
 	snprintf(job.title, sizeof(job.title), "%s", account_playlist_list[index].name);
-	list_serial = submit_job(&job);
+	list_serial = list_open(&job);
 	toast_busy("正在加载歌单…");
 }
 
@@ -705,7 +881,7 @@ static void pick_row_clicked_cb(lv_event_t *e) {
 		toast_busy("正在加载歌单…");
 		break;
 	}
-	list_serial = submit_job(&job);
+	list_serial = list_open(&job);
 }
 
 static void make_pick_row(int index) {
@@ -904,7 +1080,26 @@ static bool neteasepage_prepare_track(const char *path) {
 	return false;
 }
 
-static void play_index(int index) {
+// Tapping a row while the list is only part way loaded: the rest of the list is
+// fetched first, so the queue holds all of it, and playback starts as soon as
+// the last page is in.
+static void list_continue_after_append(void) {
+	if (play_after_fill < 0) {
+		return;
+	}
+	if (list_more && list_count < NETEASE_MAX_TRACKS && !list_loading) {
+		list_load_more();
+		return;
+	}
+	int index = play_after_fill;
+	play_after_fill = -1;
+	if (index >= list_count) {
+		index = 0;
+	}
+	play_now(index);
+}
+
+static void play_now(int index) {
 	if (index < 0 || index >= list_count || play_pending) {
 		return;
 	}
@@ -923,6 +1118,21 @@ static void play_index(int index) {
 	submit_job(&job);
 	play_pending = true;
 	toast_busy("正在加载歌曲…");
+}
+
+static void play_index(int index) {
+	if (index < 0 || index >= list_count || play_pending) {
+		return;
+	}
+	if (list_more && list_count < NETEASE_MAX_TRACKS && !list_loading) {
+		// Pages are still to come: fetch them first so that playing through
+		// the list does not stop at the last row that happened to be loaded.
+		play_after_fill = index;
+		toast_busy("正在加载剩余歌曲…");
+		list_load_more();
+		return;
+	}
+	play_now(index);
 }
 
 // Tick of the last long press on a track row. A long press is followed by a
@@ -1016,25 +1226,17 @@ static void result_cb(void *user) {
 	switch (res->kind) {
 	case JOB_SEARCH:
 		if (res->serial != list_serial) {
+			list_loading = false;
 			break; // a newer list request has already been asked for
 		}
-		toast_busy_end();
-		if (res->error[0]) {
-			toast_error(res->error);
-			break;
-		}
-		show_track_result(res, "搜索结果", "没有找到歌曲");
+		list_result(res, "搜索结果", "没有找到歌曲");
 		break;
 	case JOB_RECOMMEND:
 		if (res->serial != list_serial) {
+			list_loading = false;
 			break;
 		}
-		toast_busy_end();
-		if (res->error[0]) {
-			toast_error(res->error);
-			break;
-		}
-		show_track_result(res, "每日推荐", "暂无推荐歌曲");
+		list_result(res, "每日推荐", "暂无推荐歌曲");
 		break;
 	case JOB_CHARTS:
 		if (res->serial != charts_serial) {
@@ -1057,14 +1259,10 @@ static void result_cb(void *user) {
 		break;
 	case JOB_CHART_SONGS:
 		if (res->serial != list_serial) {
+			list_loading = false;
 			break;
 		}
-		toast_busy_end();
-		if (res->error[0]) {
-			toast_error(res->error);
-			break;
-		}
-		show_track_result(res, res->title, "榜单里没有歌曲");
+		list_result(res, res->title, "榜单里没有歌曲");
 		break;
 	case JOB_PLAY: {
 		play_pending = false;
@@ -1169,14 +1367,10 @@ static void result_cb(void *user) {
 		break;
 	case JOB_LIKED:
 		if (res->serial != list_serial) {
+			list_loading = false;
 			break;
 		}
-		toast_busy_end();
-		if (res->error[0]) {
-			toast_error(res->error);
-			break;
-		}
-		show_track_result(res, "我喜欢的音乐", "还没有喜欢的歌曲");
+		list_result(res, "我喜欢的音乐", "还没有喜欢的歌曲");
 		break;
 	case JOB_PLAYLISTS:
 		if (res->serial != playlists_serial) {
@@ -1199,14 +1393,10 @@ static void result_cb(void *user) {
 		break;
 	case JOB_PLAYLIST_SONGS:
 		if (res->serial != list_serial) {
+			list_loading = false;
 			break;
 		}
-		toast_busy_end();
-		if (res->error[0]) {
-			toast_error(res->error);
-			break;
-		}
-		show_track_result(res, res->title, "歌单里没有歌曲");
+		list_result(res, res->title, "歌单里没有歌曲");
 		break;
 	case JOB_LIKE:
 		toast_busy_end();
@@ -1250,27 +1440,25 @@ static void result_cb(void *user) {
 		show_playlist_results(res);
 		break;
 	case JOB_ARTIST_SONGS:
+		if (res->serial != list_serial) {
+			list_loading = false;
+			break;
+		}
+		list_result(res, res->title, "没有找到歌曲");
+		break;
 	case JOB_ALBUM_SONGS:
 		if (res->serial != list_serial) {
+			list_loading = false;
 			break;
 		}
-		toast_busy_end();
-		if (res->error[0]) {
-			toast_error(res->error);
-			break;
-		}
-		show_track_result(res, res->title, "没有找到歌曲");
+		list_result(res, res->title, "专辑里没有歌曲");
 		break;
 	case JOB_CLOUD:
 		if (res->serial != list_serial) {
+			list_loading = false;
 			break;
 		}
-		toast_busy_end();
-		if (res->error[0]) {
-			toast_error(res->error);
-			break;
-		}
-		show_track_result(res, "我的音乐云盘", "云盘里没有歌曲");
+		list_result(res, "我的音乐云盘", "云盘里没有歌曲");
 		break;
 	}
 	free(res);
@@ -1473,7 +1661,7 @@ static void submit_search(void) {
 		break;
 	default:
 		job.kind = JOB_SEARCH;
-		list_serial = submit_job(&job);
+		list_serial = list_open(&job);
 		toast_busy("搜索中…");
 		break;
 	}
@@ -1506,7 +1694,7 @@ static void open_daily_cb(lv_event_t *e) {
 	}
 	job_t job = {0};
 	job.kind = JOB_RECOMMEND;
-	list_serial = submit_job(&job);
+	list_serial = list_open(&job);
 	toast_busy("正在加载每日推荐…");
 }
 
@@ -1532,7 +1720,7 @@ static void open_liked_cb(lv_event_t *e) {
 	}
 	job_t job = {0};
 	job.kind = JOB_LIKED;
-	list_serial = submit_job(&job);
+	list_serial = list_open(&job);
 	toast_busy("正在加载我喜欢的音乐…");
 }
 
@@ -1894,6 +2082,8 @@ static void build_list_page(gui_config_t *cfg) {
 	lv_obj_align(list_empty, LV_ALIGN_TOP_MID, 0, settingsrow_content_top(cfg) + 100);
 	lv_obj_set_hidden(list_empty, true);
 
+	// Reaching the end of the rows asks for the next page of the list.
+	lv_obj_add_event_cb(list_container, list_scrolled_cb, LV_EVENT_SCROLL, NULL);
 	switcher_attach_back_gesture(list_screen);
 }
 
@@ -1944,7 +2134,7 @@ static void tile_cloud(void) {
 	}
 	job_t job = {0};
 	job.kind = JOB_CLOUD;
-	list_serial = submit_job(&job);
+	list_serial = list_open(&job);
 	toast_busy("正在加载云盘…");
 }
 

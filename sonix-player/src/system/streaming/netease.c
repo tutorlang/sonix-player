@@ -55,6 +55,9 @@ static char login_sdevice[64];
 // session but the interface3 EAPI route does; the signed-in calls then go
 // through EAPI as well. Kept per run beside the session.
 static bool session_use_eapi;
+// 我喜欢的音乐 is the account's special playlist (specialType 5); its id is
+// looked up once and read like any other playlist until the account changes.
+static long long liked_playlist_id;
 // 我喜欢的音乐 ids, loaded on first use for the like toggle.
 static long long liked_ids[NETEASE_MAX_LIKED];
 static int liked_count;
@@ -155,6 +158,7 @@ void netease_logout(void) {
 	cookie_jar[0] = '\0';
 	liked_loaded = false;
 	liked_count = 0;
+	liked_playlist_id = 0;
 	session_use_eapi = false;
 	char path[600];
 	session_path(path, sizeof(path));
@@ -1495,6 +1499,341 @@ int netease_playlist_songs(long long id, netease_track_t *out, int max) {
 	return netease_chart_songs(id, out, max);
 }
 
+// --- one page at a time ------------------------------------------------------
+//
+// The pages show a list a hundred songs at a time: the first page when the
+// list is opened, the rest as it is scrolled to its end. A page costs one
+// request, except the first page of a playlist, which also asks for the detail
+// that holds the id list -- the pages after it reuse those ids.
+
+static long long page_list_id = -1;
+static long long page_list_ids[NETEASE_MAX_TRACKS];
+static int page_list_count;
+
+// Reads the playlist's id list into page_list_ids. The detail answer names
+// them in trackIds; an older one lists the songs inline, and those ids are
+// taken as well.
+static bool playlist_page_ids(long long id) {
+	if (page_list_id == id && page_list_count > 0) {
+		return true;
+	}
+	page_list_id = -1;
+	page_list_count = 0;
+	char path[128];
+	snprintf(path, sizeof(path), "/api/v6/playlist/detail?id=%lld", id);
+	char *body = NULL;
+	json_doc_t doc;
+	int status = 0;
+	if (!api_get(path, &body, &doc, &status)) {
+		return false;
+	}
+	int root = json_root(&doc);
+	long code = json_obj_long(&doc, root, "code", 200);
+	if (code != 200) {
+		note_api_message(&doc, root, code);
+		api_done(body, &doc);
+		return false;
+	}
+	int playlist = json_get(&doc, root, "playlist");
+	if (playlist < 0) {
+		set_error("歌单不存在");
+		api_done(body, &doc);
+		return false;
+	}
+	int n = 0;
+	int track_ids = json_get(&doc, playlist, "trackIds");
+	int count = json_len(&doc, track_ids);
+	for (int i = 0; i < count && n < NETEASE_MAX_TRACKS; i++) {
+		long long song_id = json_obj_llong(&doc, json_at(&doc, track_ids, i), "id", 0);
+		if (song_id > 0) {
+			page_list_ids[n++] = song_id;
+		}
+	}
+	if (n == 0) {
+		int tracks = json_get(&doc, playlist, "tracks");
+		count = json_len(&doc, tracks);
+		for (int i = 0; i < count && n < NETEASE_MAX_TRACKS; i++) {
+			long long song_id = json_obj_llong(&doc, json_at(&doc, tracks, i), "id", 0);
+			if (song_id > 0) {
+				page_list_ids[n++] = song_id;
+			}
+		}
+	}
+	api_done(body, &doc);
+	page_list_id = id;
+	page_list_count = n;
+	return true;
+}
+
+// `batch` songs by id in one song/detail call.
+static int songs_for_ids(const long long *ids, int batch, netease_track_t *out, int max) {
+	char path[1400];
+	int used = snprintf(path, sizeof(path), "/api/song/detail?ids=%%5B");
+	for (int i = 0; i < batch && used > 0 && (size_t)used < sizeof(path); i++) {
+		int n = snprintf(path + used, sizeof(path) - (size_t)used, "%s%lld", i ? "," : "", ids[i]);
+		if (n <= 0 || (size_t)(used + n) >= sizeof(path)) {
+			break;
+		}
+		used += n;
+	}
+	if ((size_t)used + 3 >= sizeof(path)) {
+		set_error("列表太长");
+		return -1;
+	}
+	memcpy(path + used, "%5D", 4);
+	char *body = NULL;
+	json_doc_t doc;
+	int status = 0;
+	if (!api_get(path, &body, &doc, &status)) {
+		return -1;
+	}
+	int root = json_root(&doc);
+	long code = json_obj_long(&doc, root, "code", 200);
+	if (code != 200) {
+		note_api_message(&doc, root, code);
+		api_done(body, &doc);
+		return -1;
+	}
+	int songs = json_get(&doc, root, "songs");
+	int count = json_len(&doc, songs);
+	int written = 0;
+	for (int i = 0; i < count && written < max; i++) {
+		if (parse_song_obj(&doc, json_at(&doc, songs, i), &out[written])) {
+			written++;
+		}
+	}
+	api_done(body, &doc);
+	return written;
+}
+
+int netease_playlist_songs_page(long long playlist, int offset, netease_track_t *out, int max) {
+	clear_error();
+	if (playlist <= 0 || !out || max <= 0 || offset < 0) {
+		set_error("歌单参数无效");
+		return -1;
+	}
+	if (max > NETEASE_PAGE_SIZE) {
+		max = NETEASE_PAGE_SIZE;
+	}
+	if (!playlist_page_ids(playlist)) {
+		return -1;
+	}
+	if (offset >= page_list_count) {
+		return 0;
+	}
+	int batch = page_list_count - offset;
+	if (batch > max) {
+		batch = max;
+	}
+	return songs_for_ids(page_list_ids + offset, batch, out, max);
+}
+
+int netease_liked_songs_page(int offset, netease_track_t *out, int max) {
+	clear_error();
+	if (!netease_logged_in()) {
+		set_error("请先登录网易云");
+		return -1;
+	}
+	if (liked_playlist_id <= 0) {
+		netease_playlist_t *lists = malloc(sizeof(*lists) * NETEASE_MAX_PLAYLISTS);
+		if (!lists) {
+			set_error("内存不足");
+			return -1;
+		}
+		int n = netease_user_playlists(lists, NETEASE_MAX_PLAYLISTS);
+		long long liked = 0;
+		for (int i = 0; i < n; i++) {
+			if (lists[i].special == 5) {
+				liked = lists[i].id;
+				break;
+			}
+		}
+		for (int i = 0; liked <= 0 && i < n; i++) {
+			if (strstr(lists[i].name, "我喜欢的音乐")) {
+				liked = lists[i].id;
+			}
+		}
+		free(lists);
+		if (liked <= 0) {
+			if (n < 0) {
+				return -1;
+			}
+			set_error("没有找到我喜欢的音乐");
+			return -1;
+		}
+		liked_playlist_id = liked;
+	}
+	return netease_playlist_songs_page(liked_playlist_id, offset, out, max);
+}
+
+int netease_search_page(const char *query, int offset, netease_track_t *out, int max) {
+	clear_error();
+	if (!query || !query[0] || !out || max <= 0) {
+		set_error("搜索内容为空");
+		return -1;
+	}
+	if (offset < 0) {
+		offset = 0;
+	}
+	if (max > NETEASE_PAGE_SIZE) {
+		max = NETEASE_PAGE_SIZE;
+	}
+	char encoded[768];
+	if (!http_url_encode(query, encoded, sizeof(encoded)) || !encoded[0]) {
+		set_error("搜索内容太长");
+		return -1;
+	}
+	char path[1400];
+	snprintf(path, sizeof(path), "/api/search/get/web?s=%s&type=1&limit=%d&offset=%d", encoded, max, offset);
+	char *body = NULL;
+	json_doc_t doc;
+	int status = 0;
+	if (!api_get(path, &body, &doc, &status)) {
+		return -1;
+	}
+	int root = json_root(&doc);
+	long code = json_obj_long(&doc, root, "code", 200);
+	if (code != 200) {
+		note_api_message(&doc, root, code);
+		api_done(body, &doc);
+		return -1;
+	}
+	int result = json_get(&doc, root, "result");
+	int songs = result >= 0 ? json_get(&doc, result, "songs") : -1;
+	int count = json_len(&doc, songs);
+	int written = 0;
+	for (int i = 0; i < count && written < max; i++) {
+		if (!parse_song_obj(&doc, json_at(&doc, songs, i), &out[written])) {
+			continue;
+		}
+		if (song_seen(out, written, out[written].id)) {
+			continue;
+		}
+		written++;
+	}
+	api_done(body, &doc);
+	return written;
+}
+
+int netease_artist_songs_page(long long artist, int offset, netease_track_t *out, int max) {
+	clear_error();
+	if (artist <= 0 || !out || max <= 0) {
+		set_error("歌手参数无效");
+		return -1;
+	}
+	if (offset < 0) {
+		offset = 0;
+	}
+	if (max > NETEASE_PAGE_SIZE) {
+		max = NETEASE_PAGE_SIZE;
+	}
+	char path[256];
+	snprintf(path, sizeof(path), "/api/v1/artist/songs?id=%lld&limit=%d&offset=%d", artist, max, offset);
+	char *body = NULL;
+	json_doc_t doc;
+	int status = 0;
+	if (!api_get(path, &body, &doc, &status)) {
+		return -1;
+	}
+	int root = json_root(&doc);
+	long code = json_obj_long(&doc, root, "code", 200);
+	if (code != 200) {
+		note_api_message(&doc, root, code);
+		api_done(body, &doc);
+		return -1;
+	}
+	int songs = json_get(&doc, root, "songs");
+	int count = json_len(&doc, songs);
+	int written = 0;
+	for (int i = 0; i < count && written < max; i++) {
+		if (!parse_song_obj(&doc, json_at(&doc, songs, i), &out[written])) {
+			continue;
+		}
+		if (song_seen(out, written, out[written].id)) {
+			continue;
+		}
+		written++;
+	}
+	api_done(body, &doc);
+	return written;
+}
+
+int netease_cloud_songs_page(int offset, netease_track_t *out, int max) {
+	clear_error();
+	if (!out || max <= 0) {
+		set_error("云盘参数无效");
+		return -1;
+	}
+	if (!netease_logged_in()) {
+		set_error("请先登录网易云");
+		return -1;
+	}
+	if (offset < 0) {
+		offset = 0;
+	}
+	if (max > NETEASE_PAGE_SIZE) {
+		max = NETEASE_PAGE_SIZE;
+	}
+	char path[128];
+	snprintf(path, sizeof(path), "/api/v1/cloud/get?limit=%d&offset=%d", max, offset);
+	char *body = NULL;
+	json_doc_t doc;
+	int status = 0;
+	if (!api_get(path, &body, &doc, &status)) {
+		return -1;
+	}
+	int root = json_root(&doc);
+	long code = json_obj_long(&doc, root, "code", 200);
+	if (code != 200) {
+		note_api_message(&doc, root, code);
+		api_done(body, &doc);
+		return -1;
+	}
+	int data = json_get(&doc, root, "data");
+	int count = json_len(&doc, data);
+	int written = 0;
+	long long *ids = NULL;
+	int nids = 0;
+	int ids_cap = 0;
+	for (int i = 0; i < count && written + nids < max; i++) {
+		int item = json_at(&doc, data, i);
+		int simple = json_get(&doc, item, "simpleSong");
+		if (simple >= 0 && parse_song_obj(&doc, simple, &out[written]) && !song_seen(out, written, out[written].id)) {
+			written++;
+			continue;
+		}
+		long long id = json_obj_llong(&doc, item, "songId", 0);
+		if (id <= 0) {
+			id = json_obj_llong(&doc, item, "id", 0);
+		}
+		if (id <= 0 || song_seen(out, written, id)) {
+			continue;
+		}
+		if (nids == ids_cap) {
+			int cap = ids_cap ? ids_cap * 2 : 32;
+			if (cap > max) {
+				cap = max;
+			}
+			long long *grown = realloc(ids, sizeof(*ids) * (size_t)cap);
+			if (!grown) {
+				break;
+			}
+			ids = grown;
+			ids_cap = cap;
+		}
+		ids[nids++] = id;
+	}
+	api_done(body, &doc);
+	if (nids > 0) {
+		int extra = songs_for_ids(ids, nids, out + written, max - written);
+		if (extra > 0) {
+			written += extra;
+		}
+	}
+	free(ids);
+	return written;
+}
+
 // Loads the ids of 我喜欢的音乐 into liked_ids. False (leaving the list empty)
 // when the server will not say; the toggle then treats the song as not liked.
 static bool load_liked_ids(void) {
@@ -2059,6 +2398,7 @@ netease_login_state_t netease_login_poll(const char *key) {
 	snprintf(csrf, sizeof(csrf), "%s", found_csrf);
 	liked_loaded = false;
 	liked_count = 0;
+	liked_playlist_id = 0;
 	session_use_eapi = false;
 	cookie_jar_add_pair("MUSIC_U", music_u);
 	cookie_jar_add_pair("__csrf", csrf);
