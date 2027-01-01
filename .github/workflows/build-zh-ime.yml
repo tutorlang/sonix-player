@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RELEASE_TAG: v1.3.4-pinyin.1-netease.18
+  RELEASE_TAG: v1.3.4-pinyin.1-netease.19
   BASE_TAG: build-base-r1-stock
   BUILD_REF: feat/netease
 
@@ -243,6 +243,7 @@ jobs:
           - 网易云首页新增「音质」一行：标准 128k / 较高 320k 可切换（320k 没有音源时自动回退 128k）
           - 网易云首页新增「我喜欢的音乐」「我的歌单」入口；在任意歌曲列表长按一行可喜欢 / 取消喜欢（均需登录）
           - 修复 .17 登录后立即提示「登录已过期，请重新扫码」：扫码得到的会话在普通网页接口上查不到账号，现在同时在 interface3 的 EAPI 通道（Cookie 与 header 都带 MUSIC_U）验证账号，并据此决定后续登录类接口走哪条通道；账号一时查不到时保留会话，不再清掉登录
+          - 修复 .18 登录后没有昵称、功能仍报错：扫码成功时服务端其实在 Set-Cookie 里下发了真正的 MUSIC_U，但该值较长（超过 630 字符），被固件里偏小的 cookie / 请求头缓冲区丢弃（日志里的 jar MUSIC_U=no），于是误把 162 字符的 x-refresh-token 当作 MUSIC_U。现已扩大 cookie、会话文件与请求头缓冲区，优先保存 Set-Cookie 中的 MUSIC_U，x-refresh-token 只作后备
           - 修正 EAPI 请求在重启后不带登录凭据的问题（影响 token 续期等登录后的 EAPI 调用）
           - 彻底移除 Tidal 与 Qobuz：流媒体入口、播放与缓存、收藏、歌单同步、密钥和图标均已删除；保留电台、播客与 Last.fm
           ${STREAMLINE}
