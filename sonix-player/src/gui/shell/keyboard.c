@@ -163,6 +163,8 @@ struct keyboard_s {
 	// The Chinese layout's mode: pinyin or plain Latin letters. The mode key
 	// beside "123" on the QWERTY rows switches it.
 	uint8_t ime_mode;
+	lv_obj_t *ime_btn;
+	lv_obj_t *ime_label;
 
 	// The input-method parts (mode key and candidate strip) are built the first
 	// time the layout is Chinese (kb_ime_ensure), so that a keyboard that never
