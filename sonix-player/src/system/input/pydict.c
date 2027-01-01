@@ -43,6 +43,44 @@ static int count_cands(const char *cands) {
 	return count;
 }
 
+// The first candidate of a value list, as a length rather than a copy.
+static size_t first_cand_len(const char *val, const char **start) {
+	const char *slash = strchr(val, '/');
+	*start = val;
+	return slash ? (size_t)(slash - val) : strlen(val);
+}
+
+// True when the first candidate of `val` is already on offer: either one of the
+// exact key's candidates, or that of a prefix entry picked before it. A word
+// filed under several readings of a polyphone (最大 under zuida and zuidai)
+// would otherwise be shown twice in the strip, the second time as a prefix.
+static bool first_cand_known(const pydict_hit_t *hit, const char *val, const char *exact_cands) {
+	const char *cand = NULL;
+	size_t cand_len = first_cand_len(val, &cand);
+	if (exact_cands) {
+		for (const char *p = exact_cands; *p;) {
+			const char *slash = strchr(p, '/');
+			size_t len = slash ? (size_t)(slash - p) : strlen(p);
+			if (len == cand_len && memcmp(p, cand, len) == 0) {
+				return true;
+			}
+			if (!slash) {
+				break;
+			}
+			p = slash + 1;
+		}
+	}
+	for (int i = 0; i < hit->prefix_count; i++) {
+		const char *other = entry_val(hit->prefix_entries[i]);
+		const char *o = NULL;
+		size_t olen = first_cand_len(other, &o);
+		if (olen == cand_len && memcmp(o, cand, olen) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 bool pydict_lookup(const char *reading, pydict_hit_t *hit) {
 	if (!reading || !reading[0] || !hit) {
 		return false;
@@ -75,6 +113,9 @@ bool pydict_lookup(const char *reading, pydict_hit_t *hit) {
 		uint32_t freq = PYDICT_ENTRIES[i].freq;
 		if (hit->prefix_count == PYDICT_PREFIX_KEYS && freq <= PYDICT_ENTRIES[hit->prefix_entries[PYDICT_PREFIX_KEYS - 1]].freq) {
 			continue; // lighter than every one kept; equal keeps the earlier key
+		}
+		if (first_cand_known(hit, entry_val(i), hit->exact)) {
+			continue; // the same word is already on offer
 		}
 		int pos = hit->prefix_count < PYDICT_PREFIX_KEYS ? hit->prefix_count : PYDICT_PREFIX_KEYS - 1;
 		while (pos > 0 && PYDICT_ENTRIES[hit->prefix_entries[pos - 1]].freq < freq) {

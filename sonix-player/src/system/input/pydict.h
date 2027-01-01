@@ -21,9 +21,11 @@
 #define PYDICT_READING_CHARS 32
 #define PYDICT_READING_BYTES (PYDICT_READING_CHARS + 1)
 
-// The most keys a prefix offers candidates from. A short prefix matches many
-// keys ("zh" a few dozen); the ones picked are the heaviest (the commonest
-// word each), so the word one means to type is in the first pages.
+// The most keys a prefix offers candidates from. A short prefix matches
+// thousands of keys ("zh" about eight thousand, "y" about twelve thousand);
+// the ones picked are the heaviest (the commonest word each), so the word one
+// means to type is in the first pages. Duplicates are left out: a word filed
+// under several readings (最大 as zuida and zuidai) is offered once.
 #define PYDICT_PREFIX_KEYS 24
 
 typedef struct {

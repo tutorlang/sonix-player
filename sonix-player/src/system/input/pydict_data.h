@@ -8,9 +8,9 @@
 
 // clang-format off
 
-#define PYDICT_ENTRY_COUNT 39185
-#define PYDICT_KEY_BYTES 340635
-#define PYDICT_VAL_BYTES 445704
+#define PYDICT_ENTRY_COUNT 148757
+#define PYDICT_KEY_BYTES 1533222
+#define PYDICT_VAL_BYTES 1904408
 
 typedef struct {
 	uint32_t key; // offset into PYDICT_KEYS

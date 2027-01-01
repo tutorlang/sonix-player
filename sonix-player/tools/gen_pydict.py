@@ -5,11 +5,17 @@ The data is the pinyin input dictionary of the on-screen keyboard:
 
   * single characters, from mozillazg/pinyin-data: the readings of
     kHanyuPinlu.txt (the modern frequency dictionary's readings of the 3,800
-    commonest characters) where it has the character, and the first reading of
+    commonest characters) where it has the character, and every reading of
     pinyin.txt otherwise, so a common character is filed only under readings it
-    is actually read with;
+    is actually read with while a rare one is reachable by any of them. Every
+    character of the CJK block is in the dictionary, the rare ones behind the
+    common ones;
   * words of two or more characters, from mozillazg/phrase-pinyin-data
-    (large_pinyin.txt), keeping the 50,000 commonest by jieba frequency;
+    (large_pinyin.txt), keeping every word that also has a jieba frequency
+    (about 133,000 of its 411,000 entries);
+  * words of two to six characters that jieba knows and phrase-pinyin-data does
+    not (DERIVED_MIN_FREQ and up), with the reading spelled out from their
+    characters when every one of them is unambiguous;
   * the order of the candidates, from the word frequencies of fxsjy/jieba.
 
 All three are MIT licensed; their notices are copied into pydict_data.c.
@@ -54,12 +60,30 @@ OUT_DIR = Path(__file__).resolve().parent.parent / "src" / "system" / "input"
 # a run of at most this many letters before the caret (keyboard.c).
 KEY_CHARS_MAX = 32
 # Candidates offered per key. A syllable such as "yi" has hundreds of
-# characters; the strip pages through 48 of them, the commonest first.
-CANDS_PER_KEY = 48
-# The commonest words kept, by jieba frequency. large_pinyin.txt has over
-# 400,000 words; the long tail (names, technical terms, rare compounds) is
-# better typed character by character than carried in flash.
-PHRASE_WORDS = 50000
+# characters; the strip pages through the commonest first. 128 brings in the
+# rarer characters of a syllable too (print names and the like), which 48 did
+# not reach.
+CANDS_PER_KEY = 128
+# The words kept, by jieba frequency. large_pinyin.txt has over 400,000
+# entries but only about 133,000 of them carry a jieba frequency at all; this
+# keeps every one of those, the long tail included (singer and band names,
+# places, compounds). The entries with no frequency are unnamed rare
+# compounds: they are left out, being better typed character by character.
+PHRASE_WORDS = 140000
+# Words jieba knows but phrase-pinyin-data does not, added with a reading put
+# together from their characters, are kept from this frequency up: about
+# 49,000 words. That takes the dictionary's data from 1.2 to about 5 megabytes,
+# which is what the 5 MB of headroom in the R1 rootfs partition allows; the
+# tail below it (140,000 more words) would not fit.
+DERIVED_MIN_FREQ = 5
+# A word with several characters of more than one reading is filed under each
+# combination, up to this many; past that it is left out, the combinations
+# being more flash than the word is worth.
+DERIVED_MAX_KEYS = 8
+# Characters jieba gives no frequency to (the rare ones outside the common
+# 11,500 or so) are still filed, at this weight, so a syllable can reach them
+# behind the common characters when the strip is paged that far.
+RARE_CHAR_FREQ = 1
 
 # The CJK block pinyin-data covers, as in tools/gen_pinyin.py.
 FIRST = 0x3400
@@ -186,11 +210,16 @@ def build_entries(pinyin_path, phrase_path, freq_path, khanyu_path):
     def add(key, cand, freq):
         entries.setdefault(key, []).append((freq, cand))
 
+    # Every character of the block, with or without a frequency: the rare ones
+    # carry RARE_CHAR_FREQ so they sort behind the common characters of their
+    # syllable instead of being missing from it. A character outside the
+    # frequency dictionary files every reading pinyin-data knows, not just the
+    # first: 晟 is cheng and sheng, and only one of them would have been found.
     for ch, reads in pinyin.items():
-        freq = freqs.get(ch)
-        if not freq or not ("\u4e00" <= ch <= "\u9fff"):
+        if not ("\u4e00" <= ch <= "\u9fff"):
             continue
-        for read in khanyu.get(ch, reads[:1]):
+        freq = freqs.get(ch) or RARE_CHAR_FREQ
+        for read in khanyu.get(ch, reads):
             if len(read) <= KEY_CHARS_MAX:
                 add(read, ch, freq)
 
@@ -198,6 +227,45 @@ def build_entries(pinyin_path, phrase_path, freq_path, khanyu_path):
     ranked = sorted(((freqs[w], w, key) for w, key in phrases.items() if freqs.get(w)), key=lambda t: (-t[0], t[1]))
     for freq, word, key in ranked[:PHRASE_WORDS]:
         add(key, word, freq)
+
+    # large_pinyin.txt is heavy on compounds and gaps on the everyday part of
+    # the language: 最大, 来说, 一位, 很多 are not in it at all. Those words the
+    # frequency dictionary knows, so they are added with a reading spelled out
+    # from their own characters. A character that can be read more than one way
+    # (的 de/di, 行 xing/hang) files the word under every reading it has, so
+    # the key the typist means is always one of them -- 我的 under wo-de, not
+    # only under a guess. Words with too many such characters are left out
+    # rather than spelled out in combinations; a word the phrase data gives a
+    # reading for is never touched.
+    readings_of = {}
+    for ch, reads in pinyin.items():
+        modern = khanyu.get(ch)
+        readings_of[ch] = modern if modern else reads
+
+    spelled = 0
+    for word, freq in freqs.items():
+        if freq < DERIVED_MIN_FREQ or not (2 <= len(word) <= 6) or word in phrases:
+            continue
+        if not all("\u4e00" <= c <= "\u9fff" for c in word):
+            continue
+        choices = [readings_of.get(c) for c in word]
+        if not all(choices):
+            continue
+        combos = 1
+        for c in choices:
+            combos *= len(c)
+        if combos > DERIVED_MAX_KEYS:
+            continue
+        keys = [""]
+        for c in choices:
+            keys = [k + r for k in keys for r in c]
+        keys = [k for k in keys if len(k) <= KEY_CHARS_MAX]
+        if not keys:
+            continue
+        for key in keys:
+            add(key, word, freq)
+        spelled += 1
+    print("words spelled from their characters: %d" % spelled)
 
     keys = sorted(entries, key=lambda k: k.encode("utf-8"))
     values = []
