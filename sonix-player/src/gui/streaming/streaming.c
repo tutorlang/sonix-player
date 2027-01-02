@@ -8,6 +8,7 @@
 #include "src/gui/streaming/radiopage.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/streaming/neteasepage.h"
+#include "neteaseicons.h"
 
 lv_obj_t *streaming_screen;
 
@@ -16,7 +17,7 @@ void streaming_init(gui_config_t *cfg) {
 	podcastpage_init(cfg);
 
 	const grid_entry_t entries[] = {
-		{"网易云音乐", &icon_menu_streaming, &netease_screen, NULL},
+		{"网易云音乐", &ne_tile_netease, &netease_screen, NULL},
 			{"radio", &icon_menu_radio, &radiopage_screen, NULL},
 		{"podcasts", &icon_menu_podcast, &podcast_screen, NULL},
 	};

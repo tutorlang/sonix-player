@@ -16,6 +16,7 @@
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/theme.h"
 #include "src/gui/shell/toast.h"
+#include "neteaseicons.h"
 #include "src/system/core/config.h"
 #include "src/system/core/utils.h"
 #include "src/system/device/power.h"
@@ -2197,15 +2198,15 @@ void neteasepage_init(gui_config_t *cfg) {
 	// rows above used to, and the last three carry their current state on a
 	// second line.
 	static const grid_entry_t tiles[TILE_COUNT] = {
-		[TILE_DAILY] = {"每日推荐", &icon_sun, NULL, tile_daily},
-		[TILE_CHARTS] = {"排行榜", &icon_list_music, NULL, tile_charts},
-		[TILE_LIKED] = {"我喜欢的音乐", &icon_star_filled, NULL, tile_liked},
-		[TILE_PLAYLISTS] = {"我的歌单", &icon_menu_playlist, NULL, tile_playlists},
-		[TILE_SEARCH] = {"搜索", &icon_search, NULL, tile_search},
-		[TILE_CLOUD] = {"我的音乐云盘", &icon_files_music, NULL, tile_cloud},
-		[TILE_QUALITY] = {"音质", &icon_radio_quality, NULL, tile_quality},
-		[TILE_CACHE] = {"缓存", &icon_download, NULL, tile_cache},
-		[TILE_ACCOUNT] = {"网易云账号", &icon_artist, NULL, tile_account},
+		[TILE_DAILY] = {"每日推荐", &ne_tile_daily, NULL, tile_daily},
+		[TILE_CHARTS] = {"排行榜", &ne_tile_charts, NULL, tile_charts},
+		[TILE_LIKED] = {"我喜欢的音乐", &ne_tile_liked, NULL, tile_liked},
+		[TILE_PLAYLISTS] = {"我的歌单", &ne_tile_playlists, NULL, tile_playlists},
+		[TILE_SEARCH] = {"搜索", &ne_tile_search, NULL, tile_search},
+		[TILE_CLOUD] = {"我的音乐云盘", &ne_tile_cloud, NULL, tile_cloud},
+		[TILE_QUALITY] = {"音质", &ne_tile_quality, NULL, tile_quality},
+		[TILE_CACHE] = {"缓存", &ne_tile_cache, NULL, tile_cache},
+		[TILE_ACCOUNT] = {"网易云账号", &ne_tile_account, NULL, tile_account},
 	};
 	home_grid = gridpage_build(netease_screen, cfg, tiles, TILE_COUNT, 2, 3, true);
 	gridpage_set_scrolling(home_grid);
