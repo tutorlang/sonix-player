@@ -2298,16 +2298,16 @@ static void sf_prepare(int sample_rate) {
 
 	const double pi = 3.14159265358979;
 	sf_alpha_side = sf_q15(1.0 - exp(-2.0 * pi * 120.0 / (double)rate));
-	sf_alpha_shadow = sf_q15(1.0 - exp(-2.0 * pi * (mode == SOUNDFIELD_MODE_FRONT ? 2200.0 : 1400.0) / (double)rate));
+	sf_alpha_shadow = sf_q15(1.0 - exp(-2.0 * pi * (mode == SOUNDFIELD_MODE_FRONT ? 1800.0 : 1200.0) / (double)rate));
 	sf_alpha_comb = sf_q15(1.0 - exp(-2.0 * pi * 3000.0 / (double)rate));
 	sf_alpha_res1 = sf_q15(1.0 - exp(-2.0 * pi * 3000.0 / (double)rate));
 	sf_alpha_res2 = sf_q15(1.0 - exp(-2.0 * pi * 400.0 / (double)rate));
-	sf_itd_delay = sf_ms_samples(mode == SOUNDFIELD_MODE_FRONT ? 0.30 : 0.65, rate, SF_SHORT_MAX - 1);
+	sf_itd_delay = sf_ms_samples(mode == SOUNDFIELD_MODE_FRONT ? 0.35 : 0.75, rate, SF_SHORT_MAX - 1);
 
 	// The room: four combs of different lengths (a Schroeder bank) and two
 	// all-pass sections to smear them, the classic small-room reverb. At 48 kHz
-	// the combs sit at 25.3 to 41.9 ms, which at feedback 0.78 is a tail of
-	// about 0.6 s.
+	// the combs sit at 25.3 to 41.9 ms, which at feedback 0.82 is a tail of
+	// about 0.85 s.
 	static const double COMB_MS[SF_COMBS] = {25.3, 31.1, 36.7, 41.9};
 	static const double AP_MS[SF_ALLPASS] = {5.0, 1.7};
 	for (int i = 0; i < SF_COMBS; i++) {
@@ -2316,7 +2316,7 @@ static void sf_prepare(int sample_rate) {
 	for (int i = 0; i < SF_ALLPASS; i++) {
 		sf_ap_delay[i] = sf_ms_samples(AP_MS[i], rate, SF_AP_MAX - 1);
 	}
-	sf_comb_fb_q15 = sf_q15(0.78);
+	sf_comb_fb_q15 = sf_q15(0.82);
 	sf_ap_g_q15 = sf_q15(0.50);
 
 	double s = (double)strength / 100.0;
@@ -2331,8 +2331,8 @@ static void sf_prepare(int sample_rate) {
 	// the band under 120 Hz on the mid is lifted a little; the ear canal's own
 	// band (0.4 to 3 kHz) is lifted on the direct path, the pinna cue that
 	// makes a sound read as outside the head.
-	sf_bass_q15 = sf_q15(0.30 * s);
-	sf_res_q15 = sf_q15(0.15 * s);
+	sf_bass_q15 = sf_q15(0.40 * s);
+	sf_res_q15 = sf_q15(0.20 * s);
 	sf_w_q15 = 0;
 	sf_m_q15 = 0;
 	sf_k_q15 = 0;
@@ -2344,31 +2344,31 @@ static void sf_prepare(int sample_rate) {
 	double level = 1.0;
 
 	if (mode == SOUNDFIELD_MODE_SIDE) {
-		// Wide sides and the centre pulled back a little; the opposite channel
-		// arrives 0.65 ms late -- the interaural time of a source at 90 degrees
-		// -- darkened by the head (two poles at 1.4 kHz) and is subtracted
-		// again: a super-stereo cross-cancellation, so a hard-panned part
-		// leaves the head.
-		sf_w_q15 = sf_q15(1.0 + 0.90 * s);
-		sf_m_q15 = sf_q15(1.0 - 0.10 * s);
-		sf_k_q15 = sf_q15(0.55 * s);
-		level = 1.0 + 0.136 * s + 0.103 * s * s;
+		// Wide sides and the centre pulled back; the opposite channel arrives
+		// 0.75 ms late -- the interaural time of a source at 90 degrees --
+		// darkened by the head (two poles at 1.2 kHz) and is subtracted again:
+		// a super-stereo cross-cancellation, so a hard-panned part leaves the
+		// head.
+		sf_w_q15 = sf_q15(1.0 + 1.30 * s);
+		sf_m_q15 = sf_q15(1.0 - 0.20 * s);
+		sf_k_q15 = sf_q15(0.75 * s);
+		level = 1.0 - 0.179 * s - 0.080 * s * s;
 	} else if (mode == SOUNDFIELD_MODE_FRONT) {
-		// The same two cues at a speaker 30 degrees ahead: 0.30 ms and a 2.2 kHz
+		// The same two cues at a speaker 30 degrees ahead: 0.35 ms and a 1.8 kHz
 		// head shadow, the centre lifted and the sides narrowed -- the
 		// "speakers in front" picture, at earphone scale.
-		sf_w_q15 = sf_q15(1.0 - 0.25 * s);
-		sf_m_q15 = sf_q15(1.0 + 0.12 * s);
-		sf_k_q15 = sf_q15(0.85 * s);
-		level = 1.0 + 0.120 * s + 0.168 * s * s;
+		sf_w_q15 = sf_q15(1.0 - 0.40 * s);
+		sf_m_q15 = sf_q15(1.0 + 0.05 * s);
+		sf_k_q15 = sf_q15(1.00 * s);
+		level = 1.0 - 0.099 * s - 0.109 * s * s;
 	} else if (mode == SOUNDFIELD_MODE_WIDE) {
 		// Wider sides plus the room: the side signal into the comb bank, the
 		// wet part added back to the side so the room grows around the
 		// listener instead of the whole picture getting louder.
-		sf_w_q15 = sf_q15(1.0 + 0.55 * s);
-		sf_m_q15 = sf_q15(1.0 - 0.05 * s);
-		sf_g_q15 = sf_q15(0.55 * s);
-		level = 1.0 + 0.129 * s + 0.097 * s * s;
+		sf_w_q15 = sf_q15(1.0 + 0.75 * s);
+		sf_m_q15 = sf_q15(1.0 - 0.10 * s);
+		sf_g_q15 = sf_q15(0.80 * s);
+		level = 1.0 - 0.196 * s - 0.069 * s * s;
 	} else {
 		sf_norm_q15 = 32768;
 		return;

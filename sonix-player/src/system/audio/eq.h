@@ -268,17 +268,18 @@ int mseb_preset_for_each(mseb_preset_cb_t cb, void *user);
 //    the direct path as the pinna cue.
 //
 //      Side   pushes the image out to the ears: a wider side signal, the
-//             centre pulled back, and the opposite channel (delayed 0.65 ms,
-//             darkened at 1.4 kHz with two poles) subtracted again -- a
+//             centre pulled back, and the opposite channel (delayed 0.75 ms,
+//             darkened at 1.2 kHz with two poles) subtracted again -- a
 //             super-stereo cross-cancellation, so a hard-panned part leaves
 //             the head.
 //      Front  puts the stage in front: a crossfeed built from the same two
-//             cues at a speaker 30 degrees ahead (0.30 ms, 2.2 kHz head
-//             shadow) with the centre lifted and the sides a little narrower.
+//             cues at a speaker 30 degrees ahead (0.35 ms, 1.8 kHz head
+//             shadow) with the centre lifted and the sides narrowed more.
 //      Wide   surrounds: the side signal runs into a small-room reverb --
-//             four damped combs (25.3, 31.1, 36.7, 41.9 ms) and two all-pass
-//             sections -- and the wet part is added back to the side, so the
-//             room around the listener is wider than the recording's.
+//             four damped combs (25.3, 31.1, 36.7, 41.9 ms, feedback 0.82)
+//             and two all-pass sections -- and the wet part is added back to
+//             the side, so the room around the listener is wider than the
+//             recording's.
 //
 //    Every mode also lifts the mid below 120 Hz a little (the side high-pass
 //    leaves it behind) and scales its whole output so that switching it on
