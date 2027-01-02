@@ -290,10 +290,15 @@ int mseb_preset_for_each(mseb_preset_cb_t cb, void *user);
 //    the module off. The strength slider (0..100 %) scales each mode depths;
 //    0 is the signal untouched. The 3D chain works at a quarter of full scale
 //    (12 dB of headroom, so its gains never saturate the 32-bit states) and
-//    ends in a peak limiter at 0.9 of full scale: a mastered track already at
-//    full scale would otherwise be clamped on every drum hit, and that clamp
-//    is heard as a harsh crackle. Width and the 3D modes are stereo PCM only --
-//    the original module bypasses itself for DSD/DoP too.
+//    ends in a look-ahead peak limiter at 0.9 of full scale: a mastered track
+//    already at full scale would otherwise be clamped on every drum hit, and
+//    that clamp is heard as a harsh crackle. The samples pass a 256-frame
+//    delay (5 ms at 48 kHz) while the peak envelope of what is coming in sets
+//    the gain, so the gain follows the envelope and never the waveform -- a
+//    limiter that reacts to the sample it is looking at flattens every sample
+//    over the ceiling, which on a loud string section is audible as distortion.
+//    Width and the 3D modes are stereo PCM only -- the original module
+//    bypasses itself for DSD/DoP too.
 // ---------------------------------------------------------------------------
 
 // The width is carried in hundredths, so it stays integer arithmetic all the

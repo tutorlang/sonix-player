@@ -2270,6 +2270,14 @@ static int sf_g_q15;       // reverb (wet) gain
 static int sf_comb_fb_q15; // comb feedback
 static int sf_ap_g_q15;    // all-pass coefficient
 static int sf_norm_q15;    // level: on and off should be equally loud
+// The limiter's state lives up here because sf_prepare() clears it when the
+// mode changes; see sf_finish() further down.
+#define SF_LOOKAHEAD 256 // 5.3 ms at 48 kHz
+static int32_t sf_la_l[SF_LOOKAHEAD];
+static int32_t sf_la_r[SF_LOOKAHEAD];
+static int sf_la_pos;
+static int64_t sf_lim_env;          // peak envelope of what is coming in
+static int32_t sf_lim_gain = 32768; // Q15, the limiter's current gain
 
 static int sf_q15(double v) { return (int)(v * 32768.0 + (v >= 0.0 ? 0.5 : -0.5)); }
 
@@ -2294,12 +2302,18 @@ static void sf_prepare(int sample_rate) {
 	if (sf_ready && sf_ready_mode != mode) {
 		// The delay lines are shared between the modes -- the room in Wide, the
 		// early reflections in Side -- so whatever the old mode left behind has
-		// to go before the new one reads it.
+		// to go before the new one reads it. The limiter's look-ahead buffer
+		// goes with them.
 		memset(sf_comb, 0, sizeof(sf_comb));
 		memset(sf_comb_lp, 0, sizeof(sf_comb_lp));
 		memset(sf_comb_pos, 0, sizeof(sf_comb_pos));
 		memset(sf_ap, 0, sizeof(sf_ap));
 		memset(sf_ap_pos, 0, sizeof(sf_ap_pos));
+		memset(sf_la_l, 0, sizeof(sf_la_l));
+		memset(sf_la_r, 0, sizeof(sf_la_r));
+		sf_la_pos = 0;
+		sf_lim_env = 0;
+		sf_lim_gain = 32768;
 	}
 	sf_ready = 1;
 	sf_ready_rate = rate;
@@ -2415,42 +2429,71 @@ static inline int32_t sf_lp(int32_t lp, int32_t x, int alpha) {
 // the reverb's combs have 12 dB of headroom and never touch the 32-bit rail:
 // a state that saturates there, or a clamp at the output, is heard as a harsh
 // crackle riding on every drum hit.
-static int32_t sf_lim_gain = 32768; // Q15, the limiter's current gain
-
-// Output stage: up to the caller's scale, level match, then a peak limiter.
-// The ceiling is 0.9 of full scale; when the louder channel asks for more, the
-// gain drops to what it needs at once and climbs back over about 40 ms at
-// 48 kHz. Unlike a clamp this does not add harmonics -- the overshoot becomes a
-// brief dip in level, which is what a mastered track at full scale needs.
+// Output stage: up to the caller's scale, level match, then a look-ahead peak
+// limiter. The ceiling is 0.9 of full scale. The samples go through a short
+// delay (256 frames) while the peak envelope of the incoming signal sets the
+// gain: the envelope attacks at once and falls back over about 80 ms, the gain
+// itself moves over 16 frames. The gain therefore only ever follows the
+// envelope, not the waveform. A limiter without that look-ahead has to pull
+// the gain to the ceiling divided by the peak sample it is looking at, i.e. it
+// flattens every sample that pokes over: fine on a drum hit (a couple of
+// samples), but on a loud sustained string section that is constant
+// sample-by-sample limiting, which is heard as distortion.
 static inline void sf_finish(int64_t l, int64_t r, int32_t *out_l, int32_t *out_r) {
 	const int64_t top = 0x7FFF0000LL;      // full scale for both callers
 	const int64_t ceiling = 0x73330000LL;  // 0.9 of full scale
+	const int64_t rail = 0x7FFFFFFFLL;
 	int64_t ol = ((l << 2) * sf_norm_q15) >> 15;
 	int64_t orr = ((r << 2) * sf_norm_q15) >> 15;
+	if (ol > rail) {
+		ol = rail;
+	} else if (ol < -rail) {
+		ol = -rail;
+	}
+	if (orr > rail) {
+		orr = rail;
+	} else if (orr < -rail) {
+		orr = -rail;
+	}
+	int32_t bl = (int32_t)ol;
+	int32_t br = (int32_t)orr;
 
-	int64_t peak = ol < 0 ? -ol : ol;
-	int64_t pr = orr < 0 ? -orr : orr;
+	int64_t peak = bl < 0 ? -(int64_t)bl : (int64_t)bl;
+	int64_t pr = br < 0 ? -(int64_t)br : (int64_t)br;
 	if (pr > peak) {
 		peak = pr;
 	}
-	int32_t target = 32768;
-	if (peak > ceiling) {
-		target = (int32_t)((ceiling << 15) / peak);
-		if (target < 512) {
-			target = 512;
-		}
+	if (peak > sf_lim_env) {
+		sf_lim_env = peak; // attack at once, on the way in
+	} else {
+		sf_lim_env -= sf_lim_env >> 12; // release, about 80 ms at 48 kHz
 	}
-	if (target < sf_lim_gain) {
-		sf_lim_gain = target; // attack: at once
-	} else if (target > sf_lim_gain) {
-		int32_t step = (target - sf_lim_gain) >> 11; // release, ~40 ms at 48 kHz
-		sf_lim_gain += step > 0 ? step : 1;          // never stall below unity
+	int32_t target = 32768;
+	if (sf_lim_env > ceiling) {
+		target = (int32_t)((ceiling << 15) / sf_lim_env);
+	}
+	int32_t d = target - sf_lim_gain;
+	if (d != 0) {
+		int32_t step = d >> 4; // about 0.3 ms smoothing
+		if (step == 0) {
+			step = d > 0 ? 1 : -1;
+		}
+		sf_lim_gain += step;
 	}
 
-	ol = (ol * sf_lim_gain) >> 15;
-	orr = (orr * sf_lim_gain) >> 15;
-	// The gain was already set from this very frame, so this only catches the
-	// rounding edge and the hard ceiling of the 16-bit path.
+	int pos = sf_la_pos;
+	int32_t dl = sf_la_l[pos];
+	int32_t dr = sf_la_r[pos];
+	sf_la_l[pos] = bl;
+	sf_la_r[pos] = br;
+	pos++;
+	if (pos >= SF_LOOKAHEAD) {
+		pos = 0;
+	}
+	sf_la_pos = pos;
+
+	ol = ((int64_t)dl * sf_lim_gain) >> 15;
+	orr = ((int64_t)dr * sf_lim_gain) >> 15;
 	if (ol > top) {
 		ol = top;
 	} else if (ol < -top) {
@@ -2467,6 +2510,10 @@ static inline void sf_finish(int64_t l, int64_t r, int32_t *out_l, int32_t *out_
 
 void soundfield_reset(void) {
 	sf_lim_gain = 32768;
+	sf_lim_env = 0;
+	sf_la_pos = 0;
+	memset(sf_la_l, 0, sizeof(sf_la_l));
+	memset(sf_la_r, 0, sizeof(sf_la_r));
 	memset(sf_cross_l, 0, sizeof(sf_cross_l));
 	memset(sf_cross_r, 0, sizeof(sf_cross_r));
 	memset(sf_comb, 0, sizeof(sf_comb));
