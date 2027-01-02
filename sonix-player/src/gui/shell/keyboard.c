@@ -399,6 +399,18 @@ static void kb_cand_hide(keyboard_t *kb) {
 // Candidates are offered while typing through the input method of the layout:
 // hiragana in the Japanese layout, pinyin in the Chinese one, in a field that
 // is not a password, with the keyboard on screen.
+// The candidate strip stands on the tray, in the host page like the preview
+// bubble. It is brought to the front each time it appears: a page that puts
+// something of its own just above the keyboard (the NetEase search page has
+// its history chips there) would otherwise cover it and take its taps.
+static void kb_cand_bar_show(keyboard_t *kb) {
+	if (!kb->cand_bar) {
+		return;
+	}
+	lv_obj_set_hidden(kb->cand_bar, false);
+	lv_obj_move_foreground(kb->cand_bar);
+}
+
 static bool kb_cand_active(const keyboard_t *kb) {
 	if (!kb->field || lv_textarea_get_password_mode(kb->field) || kb->symbols || kb->t9_numbers || !kb->tray || lv_obj_is_hidden(kb->tray)) {
 		return false;
@@ -474,7 +486,7 @@ static void kb_cand_refresh(keyboard_t *kb) {
 			kb->cand_page = 0;
 		}
 		kb_cand_show_page(kb);
-		lv_obj_set_hidden(kb->cand_bar, false);
+		kb_cand_bar_show(kb);
 		return;
 	}
 	jpdict_hit_t hit;
@@ -495,7 +507,7 @@ static void kb_cand_refresh(keyboard_t *kb) {
 		kb->cand_page = 0;
 	}
 	kb_cand_show_page(kb);
-	lv_obj_set_hidden(kb->cand_bar, false);
+	kb_cand_bar_show(kb);
 }
 
 static void kb_cand_next_cb(lv_event_t *e) {

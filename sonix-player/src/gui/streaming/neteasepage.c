@@ -1,5 +1,6 @@
 #include "neteasepage.h"
 
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -182,7 +183,10 @@ static job_t list_source;
 static bool list_more;	  // the last page came back full: another may follow
 static bool list_loading; // a page is on its way
 static lv_obj_t *list_footer;
-static int play_after_fill = -1; // row tapped while the rest of the list loads
+// True while the playing queue is the list on screen (play_now() made it so).
+// Pages that arrive afterwards are then added to the queue as well, so playback
+// starts at once and still runs on through the whole list.
+static bool queue_is_list;
 
 static void play_now(int index);
 static void list_load_more(void);
@@ -192,19 +196,31 @@ static unsigned list_serial;
 
 // --- the worker -------------------------------------------------------------
 
+// The jobs wait in a small ring, not in one slot: playback starting asks for a
+// page of the list right behind its own job, and a single slot would let the
+// second overwrite the first.
+#define JOB_SLOTS 8
 static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t job_ready = PTHREAD_COND_INITIALIZER;
-static job_t pending;
-static bool have_pending;
+static job_t job_ring[JOB_SLOTS];
+static int job_head;
+static int job_count;
 static bool worker_started;
 static unsigned job_serial;
 
 static unsigned submit_job(const job_t *job) {
 	pthread_mutex_lock(&job_lock);
-	pending = *job;
-	pending.serial = ++job_serial;
-	unsigned serial = pending.serial;
-	have_pending = true;
+	if (job_count == JOB_SLOTS) {
+		// A full ring means the worker is far behind: the oldest waiting job
+		// goes, since the newest is what the user just asked for.
+		job_head = (job_head + 1) % JOB_SLOTS;
+		job_count--;
+	}
+	int tail = (job_head + job_count) % JOB_SLOTS;
+	job_ring[tail] = *job;
+	job_ring[tail].serial = ++job_serial;
+	unsigned serial = job_ring[tail].serial;
+	job_count++;
 	pthread_cond_signal(&job_ready);
 	pthread_mutex_unlock(&job_lock);
 	return serial;
@@ -237,6 +253,8 @@ static unsigned list_open(const job_t *source) {
 	list_source = *source;
 	list_more = false;
 	list_loading = true;
+	// Another list is on screen now; the playing queue is not it any more.
+	queue_is_list = false;
 	return submit_page(source, 0);
 }
 
@@ -245,11 +263,12 @@ static void *worker_main(void *arg) {
 	thread_be_background("netease");
 	for (;;) {
 		pthread_mutex_lock(&job_lock);
-		while (!have_pending) {
+		while (job_count == 0) {
 			pthread_cond_wait(&job_ready, &job_lock);
 		}
-		job_t job = pending;
-		have_pending = false;
+		job_t job = job_ring[job_head];
+		job_head = (job_head + 1) % JOB_SLOTS;
+		job_count--;
 		pthread_mutex_unlock(&job_lock);
 
 		result_t *res = calloc(1, sizeof(*res));
@@ -676,10 +695,8 @@ static void list_result(const result_t *res, const char *title, const char *empt
 	list_loading = false;
 	if (res->error[0]) {
 		list_more = false;
+		queue_is_list = false; // no more pages to add to the queue
 		list_footer_rebuild();
-		if (play_after_fill >= 0) {
-			list_continue_after_append();
-		}
 		toast_error(res->error);
 		return;
 	}
@@ -1080,23 +1097,46 @@ static bool neteasepage_prepare_track(const char *path) {
 	return false;
 }
 
-// Tapping a row while the list is only part way loaded: the rest of the list is
-// fetched first, so the queue holds all of it, and playback starts as soon as
-// the last page is in.
+// The playing queue is the list on screen and the list has grown: the new rows
+// go onto the end of the queue, the way "add to the end of the queue" does, so
+// playback carries on into them without starting the current track again.
+static void queue_extend_from_list(void) {
+	if (!queue_is_list || queue_count >= list_count) {
+		return;
+	}
+	if (playlist_count() != queue_count) {
+		// The queue is no longer the one play_now() built; leave it alone.
+		queue_is_list = false;
+		return;
+	}
+	int added = 0;
+	for (int i = queue_count; i < list_count; i++) {
+		if (!neteasecache_path_for(list_tracks[i].id, queue_paths[i], sizeof(queue_paths[i]))) {
+			break;
+		}
+		if (!playlist_insert_at(queue_paths[i], INT_MAX)) {
+			break;
+		}
+		queue_tracks[i] = list_tracks[i];
+		queue_count = i + 1;
+		added++;
+	}
+	if (added > 0) {
+		device_state_queue_changed();
+	}
+}
+
+// A page that arrived after playback began: its rows join the queue, and while
+// the queue is the list on screen the remaining pages keep coming on their own
+// so that playing through the list does not stop at what happened to be loaded.
 static void list_continue_after_append(void) {
-	if (play_after_fill < 0) {
+	if (!queue_is_list) {
 		return;
 	}
-	if (list_more && list_count < NETEASE_MAX_TRACKS && !list_loading) {
+	queue_extend_from_list();
+	if (queue_is_list && list_more && list_count < NETEASE_MAX_TRACKS && !list_loading) {
 		list_load_more();
-		return;
 	}
-	int index = play_after_fill;
-	play_after_fill = -1;
-	if (index >= list_count) {
-		index = 0;
-	}
-	play_now(index);
 }
 
 static void play_now(int index) {
@@ -1117,19 +1157,12 @@ static void play_now(int index) {
 	job.queue_index = index;
 	submit_job(&job);
 	play_pending = true;
+	queue_is_list = true;
 	toast_busy("正在加载歌曲…");
 }
 
 static void play_index(int index) {
 	if (index < 0 || index >= list_count || play_pending) {
-		return;
-	}
-	if (list_more && list_count < NETEASE_MAX_TRACKS && !list_loading) {
-		// Pages are still to come: fetch them first so that playing through
-		// the list does not stop at the last row that happened to be loaded.
-		play_after_fill = index;
-		toast_busy("正在加载剩余歌曲…");
-		list_load_more();
 		return;
 	}
 	play_now(index);
@@ -1295,6 +1328,11 @@ static void result_cb(void *user) {
 		device_state_play_list_ordered(paths, queue_count, start);
 		player_refresh_now_playing();
 		switch_screen(player_screen);
+		// Playback is running: the pages of the list still to come are asked
+		// for now, one at a time, and added to the queue as they arrive.
+		if (queue_is_list && list_more && list_count < NETEASE_MAX_TRACKS && !list_loading) {
+			list_load_more();
+		}
 		break;
 	}
 	case JOB_ENSURE:
@@ -2025,7 +2063,10 @@ static void build_search_page(gui_config_t *cfg) {
 	// past searches as chips in a box that scrolls when they do not fit above
 	// the keyboard.
 	int hist_top = field_top + 62 + 16;
-	int hist_h = (int)cfg->screen_height - 316 - 12 - hist_top;
+	// The keyboard's candidate strip stands on top of the 316-px tray
+	// (keyboard.c: a row high, (316 - 16 - 3*7) / 4 = 69 px), so the history
+	// block stops above it rather than under it.
+	int hist_h = (int)cfg->screen_height - 316 - 69 - 12 - hist_top;
 	if (hist_h < 96) {
 		hist_h = 96;
 	}
