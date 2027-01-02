@@ -7,7 +7,9 @@
 > playlists, the music cloud drive, search over songs / artists / albums /
 > playlists with a search history, lists paged a hundred at a time as they are
 > scrolled, six quality levels (128k up to 超清母带), on-the-fly caching with a
-> cache readout and clear. Tidal and Qobuz are removed in this fork.
+> cache readout and clear, and a 3D soundfield with Side / Front /
+Wide modes beside the stock stereo width. Tidal and Qobuz are removed in
+this fork.
 
 
 This is everything Sonix Player can do today, on both the **R1** and the **R3 Pro II** unless it says otherwise.
