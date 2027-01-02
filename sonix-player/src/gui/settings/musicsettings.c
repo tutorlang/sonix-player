@@ -325,28 +325,55 @@ static void build_fade_page(gui_config_t *cfg) {
 
 // ---------------------------------------------------------------------------
 // Soundfield: the stock player's Sound Field module (labelled "Campo sonoro"
-// in its Italian strings), a stereo width control. The engine lives in eq.c;
-// this is its page.
+// in its Italian strings), now a stereo width control plus three 3D modes.
+// The engine lives in eq.c; this is its page.
+//
+// One card carries the switch and one slider; the pills choose what the slider
+// means. Width mode: the width in hundredths (0.00 to 2.50). Any 3D mode: the
+// strength in per cent (0 to 100). Both live on the same 51 positions, so the
+// marks built once for the width still fit the strength.
 // ---------------------------------------------------------------------------
 
 static lv_obj_t *soundfield_screen;
 static lv_obj_t *soundfield_switch;
 static lv_obj_t *soundfield_card, *soundfield_value, *soundfield_slider;
+static lv_obj_t *soundfield_pill[SOUNDFIELD_MODES];
 
-// 0.00 to 2.00 in steps of 0.05: exactly the range the original's own plugin
-// declares for its "width" parameter.
+// 0.00 to 2.50 in steps of 0.05: the original plugin's own 0.05 step, over a
+// range long enough to be heard.
 #define SOUNDFIELD_STEPS ((SOUNDFIELD_WIDTH_MAX - SOUNDFIELD_WIDTH_MIN) / SOUNDFIELD_WIDTH_STEP + 1)
 
-static void soundfield_set_value_label(int hundredths) {
-	// Printed by hand rather than with %.2f: the whole module is integer
-	// arithmetic and there is no reason to drag a float formatter in for two
-	// decimal places.
-	lv_label_set_text_fmt(soundfield_value, "%d.%02d", hundredths / 100, hundredths % 100);
+static void soundfield_set_value_label(void) {
+	if (soundfield_get_mode() == SOUNDFIELD_MODE_WIDTH) {
+		// Printed by hand rather than with %.2f: the whole module is integer
+		// arithmetic and there is no reason to drag a float formatter in for two
+		// decimal places.
+		int hundredths = soundfield_get_width();
+		lv_label_set_text_fmt(soundfield_value, "%s %d.%02d", tr("musicsettings_soundfield_width"),
+							  hundredths / 100, hundredths % 100);
+	} else {
+		lv_label_set_text_fmt(soundfield_value, "%s %d%%", tr("musicsettings_soundfield_strength"),
+							  soundfield_get_strength());
+	}
+}
+
+// The slider position the current mode's value lives at: one grid for both, so
+// the ticks and the track never have to be rebuilt.
+static int soundfield_slider_pos(void) {
+	if (soundfield_get_mode() == SOUNDFIELD_MODE_WIDTH) {
+		return (soundfield_get_width() - SOUNDFIELD_WIDTH_MIN) / SOUNDFIELD_WIDTH_STEP;
+	}
+	return (soundfield_get_strength() - SOUNDFIELD_STRENGTH_MIN) / SOUNDFIELD_STRENGTH_STEP;
 }
 
 static void soundfield_refresh(void) {
 	bool on = soundfield_get_enabled();
-	soundfield_set_value_label(soundfield_get_width());
+	int mode = soundfield_get_mode();
+	for (int i = 0; i < SOUNDFIELD_MODES; i++) {
+		settingsrow_pill_active(soundfield_pill[i], i == mode);
+	}
+	soundfield_set_value_label();
+	lv_slider_set_value(soundfield_slider, soundfield_slider_pos(), LV_ANIM_OFF);
 	if (on) {
 		lv_obj_add_state(soundfield_switch, LV_STATE_CHECKED);
 	} else {
@@ -357,15 +384,32 @@ static void soundfield_refresh(void) {
 
 static void soundfield_toggle_cb(lv_event_t *e) {
 	(void)e;
-	soundfield_set_enabled(lv_obj_has_state(soundfield_switch, LV_STATE_CHECKED));
+	bool on = lv_obj_has_state(soundfield_switch, LV_STATE_CHECKED);
+	// Turning it on with the width still at 1.00 -- the setting that changes
+	// nothing -- gives it a width that can be heard. A width already chosen is
+	// left alone.
+	if (on && soundfield_get_mode() == SOUNDFIELD_MODE_WIDTH && soundfield_get_width() == SOUNDFIELD_WIDTH_DEFAULT) {
+		soundfield_set_width(SOUNDFIELD_WIDTH_ON);
+	}
+	soundfield_set_enabled(on);
 	soundfield_refresh();
 }
 
 static void soundfield_slider_cb(lv_event_t *e) {
 	(void)e;
-	int hundredths = SOUNDFIELD_WIDTH_MIN + (int)lv_slider_get_value(soundfield_slider) * SOUNDFIELD_WIDTH_STEP;
-	soundfield_set_width(hundredths);
-	soundfield_set_value_label(soundfield_get_width());
+	int pos = (int)lv_slider_get_value(soundfield_slider);
+	if (soundfield_get_mode() == SOUNDFIELD_MODE_WIDTH) {
+		soundfield_set_width(SOUNDFIELD_WIDTH_MIN + pos * SOUNDFIELD_WIDTH_STEP);
+	} else {
+		soundfield_set_strength(SOUNDFIELD_STRENGTH_MIN + pos * SOUNDFIELD_STRENGTH_STEP);
+	}
+	soundfield_set_value_label();
+}
+
+static void soundfield_mode_cb(lv_event_t *e) {
+	int mode = (int)(intptr_t)lv_event_get_user_data(e);
+	soundfield_set_mode(mode);
+	soundfield_refresh();
 }
 
 static void build_soundfield_page(gui_config_t *cfg) {
@@ -375,8 +419,16 @@ static void build_soundfield_page(gui_config_t *cfg) {
 	soundfield_card = settingsrow_toggle_slider(container, "musicsettings_soundfield", SOUNDFIELD_STEPS, &soundfield_switch,
 											   &soundfield_value, &soundfield_slider, soundfield_toggle_cb,
 											   soundfield_slider_cb);
-	lv_slider_set_value(soundfield_slider,
-						(soundfield_get_width() - SOUNDFIELD_WIDTH_MIN) / SOUNDFIELD_WIDTH_STEP, LV_ANIM_OFF);
+
+	static const char *const MODE_KEYS[SOUNDFIELD_MODES] = {
+		"musicsettings_soundfield_mode_width", "musicsettings_soundfield_mode_side",
+		"musicsettings_soundfield_mode_front", "musicsettings_soundfield_mode_wide",
+	};
+	lv_obj_t *mode_pills = NULL;
+	settingsrow_pills(container, "musicsettings_soundfield_mode", &mode_pills);
+	for (int i = 0; i < SOUNDFIELD_MODES; i++) {
+		soundfield_pill[i] = settingsrow_pill(mode_pills, MODE_KEYS[i], i, soundfield_mode_cb);
+	}
 
 	lv_obj_t *note = lv_label_create(container);
 	lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);

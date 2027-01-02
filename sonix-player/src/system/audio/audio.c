@@ -2984,14 +2984,14 @@ static void play_wav_file(const char *filepath) {
 				// Soundfield last, on the finished stereo pair -- the stock
 				// module sits at the end of the chain too, taking whatever the
 				// tone shaping left it and widening that.
-				soundfield_process((short *)buffer, frames_read, info.channels);
+				soundfield_process((short *)buffer, frames_read, info.channels, info.sample_rate);
 				crossfeed_process((short *)buffer, frames_read, info.channels, info.sample_rate);
 				mono_process((short *)buffer, frames_read, info.channels);
 				balance_process((short *)buffer, frames_read, info.channels);
 			} else {
 				replaygain_process_s32((int32_t *)buffer, frames_read, info.channels);
 				eq_process_s32((int32_t *)buffer, frames_read, info.channels, info.sample_rate);
-				soundfield_process_s32((int32_t *)buffer, frames_read, info.channels);
+				soundfield_process_s32((int32_t *)buffer, frames_read, info.channels, info.sample_rate);
 				crossfeed_process_s32((int32_t *)buffer, frames_read, info.channels, info.sample_rate);
 				mono_process_s32((int32_t *)buffer, frames_read, info.channels);
 				balance_process_s32((int32_t *)buffer, frames_read, info.channels);
@@ -3225,8 +3225,10 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 
 	// New track, clean start: the crossfeed delay line still holds half a
 	// millisecond of the previous one, which would be audible over a quiet
-	// opening.
+	// opening. The soundfield's reflections reach further back (22 ms), so
+	// they are emptied too.
 	crossfeed_reset();
+	soundfield_reset();
 
 	// DoP: the frames are DSD bits with a marker byte the DAC watches for, not
 	// audio. Nothing in the chain may touch them -- see decoder_passthrough().
@@ -3463,8 +3465,10 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			speed_reset(stretch);
 			// Same for the crossfeed delay line: it holds half a millisecond of
 			// the point just left, which without this is heard crossing from
-			// one ear to the other.
+			// one ear to the other. And the soundfield's, whose reflections
+			// reach back up to 22 ms.
 			crossfeed_reset();
+			soundfield_reset();
 			if (decim_factor > 1) {
 				decimate_reset(&decim);
 			}
@@ -3676,7 +3680,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 				// actually hear.
 				replaygain_process_s32((int32_t *)buffer, (int)frames_read, channels);
 				eq_process_s32((int32_t *)buffer, (int)frames_read, channels, out_rate);
-				soundfield_process_s32((int32_t *)buffer, (int)frames_read, channels);
+				soundfield_process_s32((int32_t *)buffer, (int)frames_read, channels, out_rate);
 				// Crossfeed after soundfield and before balance: one widens the
 				// image, this pulls it back inside the head, and balance stays
 				// the last word on what reaches each ear.
@@ -3703,7 +3707,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 				// The graphic EQ, in place on the decoded block. A no-op when off.
 				eq_process((short *)buffer, (int)frames_read, channels, sample_rate);
 				// ...then the stereo width, at the end of the chain.
-				soundfield_process((short *)buffer, (int)frames_read, channels);
+				soundfield_process((short *)buffer, (int)frames_read, channels, sample_rate);
 				// Crossfeed right after: what soundfield widened, this pulls
 				// back inside the head.
 				crossfeed_process((short *)buffer, (int)frames_read, channels, sample_rate);

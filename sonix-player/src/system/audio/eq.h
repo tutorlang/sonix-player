@@ -242,36 +242,93 @@ typedef bool (*mseb_preset_cb_t)(const char *name, void *user);
 int mseb_preset_for_each(mseb_preset_cb_t cb, void *user);
 
 // ---------------------------------------------------------------------------
-// Soundfield -- the stock player's "Sound Field" module, rebuilt from the
-// original's own DSP loop (decompile FUN_00631a4c). It is a mid/side width
-// control:
+// Soundfield -- two things sharing one module and one switch:
 //
-//     mid  = (L + R) / 2          side = (R - L) / 2
-//     L'   = mid - width * side   R'   = mid + width * side
+// 1. WIDTH, the stock player's "Sound Field" module rebuilt from the original's
+//    own DSP loop (decompile FUN_00631a4c): a mid/side width control
 //
-// so width 1.00 is the signal untouched, 0.00 collapses to mono and 2.00
-// doubles the stereo spread. The plugin declares its own parameter as
-// min 0, max 2, step 0.05 ("param_list" in FUN_00631e8c), which is exactly
-// the range offered here, and it runs on stereo PCM only -- the original
-// bypasses itself for DSD/DoP too.
+//        mid  = (L + R) / 2          side = (R - L) / 2
+//        L'   = mid - width * side   R'   = mid + width * side
+//
+//    so width 1.00 is the signal untouched, 0.00 collapses to mono and 2.50
+//    widens the stage. The plugin declares its own parameter as min 0, max 2,
+//    step 0.05 ("param_list" in FUN_00631e8c); the range goes a little past
+//    that here because 2.00 was not enough to be heard. The side path is
+//    high-passed at about 120 Hz first: below that the ear does not localise
+//    from differences between the channels, and widening there only smears
+//    the bass.
+//
+// 2. The 3D MODES, which is what a width control cannot do: change WHEN the
+//    sound reaches each ear, not only how loud. Width alone can only stretch
+//    the stereo picture inside the head; these three build a picture outside
+//    it, along the lines of the "Side / Front / Wide" choices on a phone's
+//    3D surround. All integer arithmetic, a few delay lines, no HRTF tables.
+//
+//      Side   pushes the image out to the ears: a wider side signal, the
+//             centre pulled back, and the opposite channel (delayed 0.40 ms,
+//             low-passed at 2.5 kHz) subtracted again -- a super-stereo
+//             cross-cancellation, so a hard-panned part leaves the head.
+//      Front  puts the stage in front: a light crossfeed (delayed 0.20 ms,
+//             low-passed at 1.2 kHz) with the centre lifted and the sides a
+//             little narrower -- the same reasoning as the crossfeed module,
+//             tuned to sit in front rather than to one side.
+//      Wide   surrounds: the side signal goes through three early reflections
+//             (9.7, 15.1, 22.3 ms, low-passed at 3.5 kHz, each quieter than
+//             the last) which are added back to the side, so the room around
+//             the listener is wider than the recording's.
+//
+//    The strength slider (0..100 %) scales each mode's depths; 0 is the
+//    signal untouched. Width and the 3D modes are stereo PCM only -- the
+//    original module bypasses itself for DSD/DoP too.
 // ---------------------------------------------------------------------------
 
 // The width is carried in hundredths, so it stays integer arithmetic all the
 // way to the samples.
 #define SOUNDFIELD_WIDTH_MIN 0
-#define SOUNDFIELD_WIDTH_MAX 200
+#define SOUNDFIELD_WIDTH_MAX 250
 #define SOUNDFIELD_WIDTH_STEP 5
 #define SOUNDFIELD_WIDTH_DEFAULT 100
+// What switching the module on gives when the width has never been touched:
+// 1.00 is the signal untouched, and a switch that turns on to no audible
+// change reads as a setting that does nothing.
+#define SOUNDFIELD_WIDTH_ON 130
+
+enum {
+	SOUNDFIELD_MODE_WIDTH, // the stock width control
+	SOUNDFIELD_MODE_SIDE,
+	SOUNDFIELD_MODE_FRONT,
+	SOUNDFIELD_MODE_WIDE,
+	SOUNDFIELD_MODES,
+};
+
+#define SOUNDFIELD_STRENGTH_MIN 0
+#define SOUNDFIELD_STRENGTH_MAX 100
+#define SOUNDFIELD_STRENGTH_STEP 2
+#define SOUNDFIELD_STRENGTH_DEFAULT 60
 
 void soundfield_set_enabled(bool enabled); // saved to config
 bool soundfield_get_enabled(void);
 void soundfield_set_width(int hundredths); // clamped and snapped to the step
 int soundfield_get_width(void);
+void soundfield_set_mode(int mode);
+int soundfield_get_mode(void);
+void soundfield_set_strength(int percent); // clamped and snapped to the step
+int soundfield_get_strength(void);
+
+// True while a 3D mode is on. Those do their own work across the ears, so the
+// separate crossfeed module steps back rather than pulling the image in again.
+bool soundfield_is_3d(void);
+
+// Clears the delay lines and filters. Call on every new track and every seek,
+// beside crossfeed_reset(): what is in them belongs to the previous position.
+void soundfield_reset(void);
 
 // In place on interleaved PCM, audio thread only. A no-op when the module is
-// off, when the width is 1.00, or when the stream is not stereo.
-void soundfield_process(short *frames, int frame_count, int channels);
-void soundfield_process_s32(int32_t *frames, int frame_count, int channels);
+// off, when the width mode sits at 1.00, when a 3D mode has no strength, or
+// when the stream is not stereo. The sample rate is needed from here on:
+// every delay in the 3D modes is in milliseconds.
+void soundfield_process(short *frames, int frame_count, int channels, int sample_rate);
+void soundfield_process_s32(int32_t *frames, int frame_count, int channels, int sample_rate);
 
 // ---------------------------------------------------------------------------
 // Channel balance

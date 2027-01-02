@@ -55,11 +55,14 @@ static char peq_preset_dir[512];
 static volatile int mseb_enabled;
 static volatile unsigned settings_version = 1;
 
-// Soundfield: on/off and the stereo width in hundredths (100 = untouched).
-// It sits outside `settings_version` on purpose -- it has no coefficients to
-// rebuild, the audio thread just reads the two numbers per buffer.
+// Soundfield: on/off and the stock stereo width in hundredths (100 =
+// untouched), plus the 3D mode and its strength. It sits outside
+// `settings_version` on purpose -- the audio thread just reads the numbers
+// per buffer and recomputes its few coefficients when one of them changes.
 static volatile int sf_enabled;
 static volatile int sf_width = SOUNDFIELD_WIDTH_DEFAULT;
+static volatile int sf_mode = SOUNDFIELD_MODE_WIDTH;
+static volatile int sf_strength = SOUNDFIELD_STRENGTH_DEFAULT;
 
 // ---------------------------------------------------------------------------
 // Channel balance -- see eq.h for where its range comes from.
@@ -160,6 +163,13 @@ static int clamp_width(int hundredths) {
 	// Snapped to the plugin's own 0.05 step, so a stale config value cannot
 	// leave the slider between two positions.
 	return (hundredths / SOUNDFIELD_WIDTH_STEP) * SOUNDFIELD_WIDTH_STEP;
+}
+
+static int clamp_mode(int mode) {
+	if (mode < 0 || mode >= SOUNDFIELD_MODES) {
+		return SOUNDFIELD_MODE_WIDTH;
+	}
+	return mode;
 }
 
 // ---------------------------------------------------------------------------
@@ -286,6 +296,10 @@ void eq_init(void) {
 	eq_width = width >= 0 && width < EQ_WIDTHS ? (int)width : EQ_WIDTH_NORMAL;
 	sf_enabled = (int)config_get_int("soundfield", "enabled", 0);
 	sf_width = clamp_width((int)config_get_int("soundfield", "width", SOUNDFIELD_WIDTH_DEFAULT));
+	sf_mode = clamp_mode((int)config_get_int("soundfield", "mode", SOUNDFIELD_MODE_WIDTH));
+	sf_strength = clamp_step((int)config_get_int("soundfield", "strength", SOUNDFIELD_STRENGTH_DEFAULT),
+							 SOUNDFIELD_STRENGTH_MIN, SOUNDFIELD_STRENGTH_MAX, SOUNDFIELD_STRENGTH_STEP);
+	soundfield_reset();
 
 	bal_enabled = (int)config_get_int("balance", "enabled", 0);
 	mono_enabled = config_get_int("audio", "mono", 0) ? 1 : 0;
@@ -2184,17 +2198,171 @@ void eq_process_s32(int32_t *frames, int frame_count, int channels, int sample_r
 }
 
 // ---------------------------------------------------------------------------
-// Soundfield. The stock module's arithmetic, kept in integers: the original
-// normalises to float, does mid/side, and scales back; the same result comes
-// out of
+// Soundfield. The width half is the stock module's arithmetic, kept in
+// integers: the original normalises to float, does mid/side, and scales back;
+// the same result comes out of
 //
 //     sum = L + R          d = (R - L) * width
 //     L'  = (sum - d) / 2  R' = (sum + d) / 2
 //
 // with `width` in hundredths, which is exact at width = 1.00 (L' = L, R' = R)
-// rather than merely very close -- a "no effect" setting that quietly dithers
-// the bottom bit is worse than no module at all.
+// -- and at 1.00 the path returns before doing anything, which is the only way
+// to keep that exactness once the side high-pass is in front of it.
+//
+// The 3D modes are described in eq.h: what each is for and what it is made
+// of. Their state is here: a short delay for the cross-ear path, one long one
+// for the reflections, and the one-pole filters that darken them.
 // ---------------------------------------------------------------------------
+
+#define SF_TAPS 3
+
+// Buffers sized for 384 kHz, the highest rate the DAC takes: the longest
+// reflection (22.3 ms) is 8 563 samples there, the longest cross-ear path
+// (0.40 ms) is 154.
+#define SF_SHORT_MAX 512
+#define SF_LONG_MAX 9216
+
+static int32_t sf_cross_l[SF_SHORT_MAX];
+static int32_t sf_cross_r[SF_SHORT_MAX];
+static int sf_cross_pos;
+static int32_t sf_long[SF_LONG_MAX];
+static int sf_long_pos;
+
+static int32_t sf_side_lp;    // one-pole low-pass the side high-pass subtracts
+static int32_t sf_cross_lp_l; // the darkening of the cross-ear path
+static int32_t sf_cross_lp_r;
+static int32_t sf_tap_lp[SF_TAPS];
+
+// What was prepared last time: the rate and the settings that enter the
+// coefficients. The exp() calls run once per change, never per buffer.
+static int sf_ready;
+static int sf_ready_rate;
+static int sf_ready_mode;
+static int sf_ready_strength;
+static int sf_alpha_side;  // Q15 one-pole, the 120 Hz side high-pass
+static int sf_alpha_cross; // Q15 one-pole, the cross-ear low-pass
+static int sf_alpha_tap;   // Q15 one-pole, the reflections' low-pass
+static int sf_cross_delay; // samples
+static int sf_tap_delay[SF_TAPS];
+static int sf_w_q15;    // side width
+static int sf_m_q15;    // centre gain
+static int sf_k_q15;    // cross-ear gain
+static int sf_g_q15;    // reflections gain
+static int sf_tap_g_q15[SF_TAPS];
+static int sf_norm_q15; // headroom, so a mode does not raise the level
+
+static int sf_q15(double v) { return (int)(v * 32768.0 + (v >= 0.0 ? 0.5 : -0.5)); }
+
+static int sf_ms_samples(double ms, int rate, int limit) {
+	int samples = (int)(ms * (double)rate / 1000.0 + 0.5);
+	if (samples < 0) {
+		samples = 0;
+	}
+	if (samples > limit) {
+		samples = limit;
+	}
+	return samples;
+}
+
+static void sf_prepare(int sample_rate) {
+	int rate = sample_rate > 0 ? sample_rate : 48000;
+	int mode = sf_mode;
+	int strength = sf_strength;
+	if (sf_ready && sf_ready_rate == rate && sf_ready_mode == mode && sf_ready_strength == strength) {
+		return;
+	}
+	sf_ready = 1;
+	sf_ready_rate = rate;
+	sf_ready_mode = mode;
+	sf_ready_strength = strength;
+
+	const double pi = 3.14159265358979;
+	sf_alpha_side = sf_q15(1.0 - exp(-2.0 * pi * 120.0 / (double)rate));
+	sf_alpha_cross = sf_q15(1.0 - exp(-2.0 * pi * (mode == SOUNDFIELD_MODE_FRONT ? 1200.0 : 2500.0) / (double)rate));
+	sf_alpha_tap = sf_q15(1.0 - exp(-2.0 * pi * 3500.0 / (double)rate));
+	sf_cross_delay = sf_ms_samples(mode == SOUNDFIELD_MODE_FRONT ? 0.20 : 0.40, rate, SF_SHORT_MAX - 1);
+
+	// The early reflections: shorter and louder first, the way a room returns
+	// its first reflections to the ears.
+	static const double TAP_MS[SF_TAPS] = {9.7, 15.1, 22.3};
+	static const double TAP_LEVEL[SF_TAPS] = {0.55, 0.45, 0.35};
+	for (int i = 0; i < SF_TAPS; i++) {
+		sf_tap_delay[i] = sf_ms_samples(TAP_MS[i], rate, SF_LONG_MAX - 1);
+		sf_tap_g_q15[i] = sf_q15(TAP_LEVEL[i]);
+	}
+
+	double s = (double)strength / 100.0;
+	if (s < 0.0) {
+		s = 0.0;
+	}
+	if (s > 1.0) {
+		s = 1.0;
+	}
+
+	if (mode == SOUNDFIELD_MODE_SIDE) {
+		// Wide sides, centre pulled back a little, the opposite channel
+		// subtracted after its delay: mid falls by (1 - k) and side rises by
+		// (1 + k), so the picture moves from between the ears out to them.
+		sf_w_q15 = sf_q15(1.0 + 0.75 * s);
+		sf_m_q15 = sf_q15(1.0 - 0.10 * s);
+		sf_k_q15 = sf_q15(0.30 * s);
+		sf_g_q15 = 0;
+		sf_norm_q15 = sf_q15(1.0 / (1.0 + 0.40 * s));
+	} else if (mode == SOUNDFIELD_MODE_FRONT) {
+		// A light crossfeed with the centre lifted and the sides a little
+		// narrower: the "speakers in front" picture, at earphone scale.
+		sf_w_q15 = sf_q15(1.0 - 0.15 * s);
+		sf_m_q15 = sf_q15(1.0 + 0.12 * s);
+		sf_k_q15 = sf_q15(0.50 * s);
+		sf_g_q15 = 0;
+		sf_norm_q15 = sf_q15(1.0 / (1.0 + 0.50 * s));
+	} else if (mode == SOUNDFIELD_MODE_WIDE) {
+		// Wider sides plus the reflections, which are scaled by g on the way
+		// back into the side.
+		sf_w_q15 = sf_q15(1.0 + 0.45 * s);
+		sf_m_q15 = sf_q15(1.0 - 0.05 * s);
+		sf_k_q15 = 0;
+		sf_g_q15 = sf_q15(0.50 * s);
+		sf_norm_q15 = sf_q15(1.0 / (1.0 + 0.23 * s));
+	} else {
+		sf_w_q15 = 0;
+		sf_m_q15 = 0;
+		sf_k_q15 = 0;
+		sf_g_q15 = 0;
+		sf_norm_q15 = 32768;
+	}
+}
+
+// Q15 multiply with saturation. With the width and reflection gains a pair of
+// full-scale samples can leave the 32-bit range, and a wrap there is a click.
+static inline int32_t sf_s32(int64_t v) {
+	if (v > INT32_MAX) {
+		return INT32_MAX;
+	}
+	if (v < INT32_MIN) {
+		return INT32_MIN;
+	}
+	return (int32_t)v;
+}
+
+static inline int32_t sf_mul(int64_t x, int gain) { return sf_s32((x * gain) >> 15); }
+
+// One-pole low-pass step: lp += alpha * (x - lp). Returns the new state.
+static inline int32_t sf_lp(int32_t lp, int32_t x, int alpha) {
+	return sf_s32((int64_t)lp + ((((int64_t)x - lp) * alpha) >> 15));
+}
+
+void soundfield_reset(void) {
+	memset(sf_cross_l, 0, sizeof(sf_cross_l));
+	memset(sf_cross_r, 0, sizeof(sf_cross_r));
+	memset(sf_long, 0, sizeof(sf_long));
+	memset(sf_tap_lp, 0, sizeof(sf_tap_lp));
+	sf_cross_pos = 0;
+	sf_long_pos = 0;
+	sf_side_lp = 0;
+	sf_cross_lp_l = 0;
+	sf_cross_lp_r = 0;
+}
 
 void soundfield_set_enabled(bool enabled) {
 	sf_enabled = enabled ? 1 : 0;
@@ -2211,6 +2379,24 @@ void soundfield_set_width(int hundredths) {
 }
 
 int soundfield_get_width(void) { return sf_width; }
+
+void soundfield_set_mode(int mode) {
+	sf_mode = clamp_mode(mode);
+	config_set_int("soundfield", "mode", sf_mode);
+	config_save();
+}
+
+int soundfield_get_mode(void) { return sf_mode; }
+
+void soundfield_set_strength(int percent) {
+	sf_strength = clamp_step(percent, SOUNDFIELD_STRENGTH_MIN, SOUNDFIELD_STRENGTH_MAX, SOUNDFIELD_STRENGTH_STEP);
+	config_set_int("soundfield", "strength", sf_strength);
+	config_save();
+}
+
+int soundfield_get_strength(void) { return sf_strength; }
+
+bool soundfield_is_3d(void) { return sf_enabled != 0 && sf_mode != SOUNDFIELD_MODE_WIDTH; }
 
 void balance_set_enabled(bool enabled) {
 	bal_enabled = enabled ? 1 : 0;
@@ -2288,23 +2474,138 @@ void mono_process_s32(int32_t *frames, int frame_count, int channels) {
 	}
 }
 
-void soundfield_process(short *frames, int frame_count, int channels) {
-	int w = sf_width;
-	// Stereo only, exactly as the original: there is no width to speak of in a
-	// mono stream, and the module has nothing to say about anything else.
-	if (!sf_enabled || w == 100 || channels != 2 || frame_count <= 0 || !frames) {
+// One frame through a 3D mode, on samples in the 32-bit domain (the 16-bit
+// path shifts its samples up into it and back down). Every intermediate is
+// 64-bit where a gain is applied: the samples already fill the word.
+static void sf_frame_3d(int32_t l, int32_t r, int mode, int32_t *out_l, int32_t *out_r) {
+	int64_t mid = ((int64_t)l + r) >> 1;
+	int64_t side = ((int64_t)r - l) >> 1;
+
+	// The side high-pass, so the bass stays in the middle, then the mode's
+	// width and centre gain.
+	sf_side_lp = sf_lp(sf_side_lp, sf_s32(side), sf_alpha_side);
+	int64_t hp = side - sf_side_lp;
+	int64_t ml = sf_mul(mid, sf_m_q15);
+	int64_t sl = sf_mul(hp, sf_w_q15);
+	int64_t left = ml - sl;
+	int64_t right = ml + sl;
+
+	if (mode == SOUNDFIELD_MODE_WIDE) {
+		// The reflections live on the side: delayed, dark, quieter copies of
+		// what the sides carried a moment ago, added back to them.
+		int pos = sf_long_pos;
+		sf_long[pos] = sf_s32(hp);
+		int64_t wet = 0;
+		for (int t = 0; t < SF_TAPS; t++) {
+			int idx = pos - sf_tap_delay[t];
+			if (idx < 0) {
+				idx += SF_LONG_MAX;
+			}
+			sf_tap_lp[t] = sf_lp(sf_tap_lp[t], sf_long[idx], sf_alpha_tap);
+			wet += sf_mul(sf_tap_lp[t], sf_tap_g_q15[t]);
+		}
+		pos++;
+		if (pos >= SF_LONG_MAX) {
+			pos = 0;
+		}
+		sf_long_pos = pos;
+		wet = sf_mul(wet, sf_g_q15);
+		*out_l = sf_mul(left - wet, sf_norm_q15);
+		*out_r = sf_mul(right + wet, sf_norm_q15);
 		return;
 	}
 
+	// Side and Front: the opposite channel through the short delay and the
+	// low-pass, subtracted to widen (Side) or added to bring it in (Front).
+	int pos = sf_cross_pos;
+	sf_cross_l[pos] = sf_s32(left);
+	sf_cross_r[pos] = sf_s32(right);
+	int idx = pos - sf_cross_delay;
+	if (idx < 0) {
+		idx += SF_SHORT_MAX;
+	}
+	int32_t dl = sf_cross_l[idx];
+	int32_t dr = sf_cross_r[idx];
+	pos++;
+	if (pos >= SF_SHORT_MAX) {
+		pos = 0;
+	}
+	sf_cross_pos = pos;
+	sf_cross_lp_l = sf_lp(sf_cross_lp_l, dl, sf_alpha_cross);
+	sf_cross_lp_r = sf_lp(sf_cross_lp_r, dr, sf_alpha_cross);
+	int64_t k_l = sf_mul(sf_cross_lp_l, sf_k_q15);
+	int64_t k_r = sf_mul(sf_cross_lp_r, sf_k_q15);
+
+	int64_t outl;
+	int64_t outr;
+	if (mode == SOUNDFIELD_MODE_SIDE) {
+		outl = left - k_r;
+		outr = right - k_l;
+	} else {
+		outl = left + k_r;
+		outr = right + k_l;
+	}
+	*out_l = sf_mul(outl, sf_norm_q15);
+	*out_r = sf_mul(outr, sf_norm_q15);
+}
+
+void soundfield_process(short *frames, int frame_count, int channels, int sample_rate) {
+	int mode = sf_mode;
+	// Stereo only, exactly as the original: there is no width to speak of in a
+	// mono stream, and the module has nothing to say about anything else.
+	if (!sf_enabled || channels != 2 || frame_count <= 0 || !frames) {
+		return;
+	}
+
+	if (mode == SOUNDFIELD_MODE_WIDTH) {
+		int w = sf_width;
+		// 1.00 is the signal untouched, and returning here is what keeps that
+		// exact now that a side high-pass sits in front of the scaling.
+		if (w == 100) {
+			return;
+		}
+		sf_prepare(sample_rate);
+		for (int n = 0; n < frame_count; n++) {
+			int l = frames[n * 2];
+			int r = frames[n * 2 + 1];
+			int sum = l + r;
+			int side = (r - l) / 2;
+			sf_side_lp = sf_lp(sf_side_lp, side, sf_alpha_side);
+			int hp = side - sf_side_lp;
+			int d = (hp * 2 * w) / 100;
+
+			int out_l = (sum - d) / 2;
+			int out_r = (sum + d) / 2;
+
+			if (out_l > 32767) {
+				out_l = 32767;
+			} else if (out_l < -32768) {
+				out_l = -32768;
+			}
+			if (out_r > 32767) {
+				out_r = 32767;
+			} else if (out_r < -32768) {
+				out_r = -32768;
+			}
+
+			frames[n * 2] = (short)out_l;
+			frames[n * 2 + 1] = (short)out_r;
+		}
+		return;
+	}
+
+	if (sf_strength <= 0) {
+		return;
+	}
+	sf_prepare(sample_rate);
 	for (int n = 0; n < frame_count; n++) {
-		int l = frames[n * 2];
-		int r = frames[n * 2 + 1];
-		int sum = l + r;
-		int d = ((r - l) * w) / 100;
-
-		int out_l = (sum - d) / 2;
-		int out_r = (sum + d) / 2;
-
+		int32_t l = (int32_t)frames[n * 2] * 65536;
+		int32_t r = (int32_t)frames[n * 2 + 1] * 65536;
+		int32_t out_l;
+		int32_t out_r;
+		sf_frame_3d(l, r, mode, &out_l, &out_r);
+		out_l = sf_s32(((int64_t)out_l + 32768) >> 16);
+		out_r = sf_s32(((int64_t)out_r + 32768) >> 16);
 		if (out_l > 32767) {
 			out_l = 32767;
 		} else if (out_l < -32768) {
@@ -2315,42 +2616,49 @@ void soundfield_process(short *frames, int frame_count, int channels) {
 		} else if (out_r < -32768) {
 			out_r = -32768;
 		}
-
 		frames[n * 2] = (short)out_l;
 		frames[n * 2 + 1] = (short)out_r;
 	}
 }
 
-void soundfield_process_s32(int32_t *frames, int frame_count, int channels) {
-	int w = sf_width;
-	if (!sf_enabled || w == 100 || channels != 2 || frame_count <= 0 || !frames) {
+void soundfield_process_s32(int32_t *frames, int frame_count, int channels, int sample_rate) {
+	int mode = sf_mode;
+	if (!sf_enabled || channels != 2 || frame_count <= 0 || !frames) {
 		return;
 	}
 
+	if (mode == SOUNDFIELD_MODE_WIDTH) {
+		int w = sf_width;
+		if (w == 100) {
+			return;
+		}
+		sf_prepare(sample_rate);
+		for (int n = 0; n < frame_count; n++) {
+			// 64-bit throughout: L + R already overflows 32 bits, and the
+			// difference times a width of 2.50 overflows it twice over.
+			int64_t l = frames[n * 2];
+			int64_t r = frames[n * 2 + 1];
+			int64_t side = (r - l) / 2;
+			sf_side_lp = sf_lp(sf_side_lp, sf_s32(side), sf_alpha_side);
+			int64_t hp = side - sf_side_lp;
+			int64_t d = (hp * 2 * w) / 100;
+
+			frames[n * 2] = sf_s32((l + r - d) / 2);
+			frames[n * 2 + 1] = sf_s32((l + r + d) / 2);
+		}
+		return;
+	}
+
+	if (sf_strength <= 0) {
+		return;
+	}
+	sf_prepare(sample_rate);
 	for (int n = 0; n < frame_count; n++) {
-		// 64-bit throughout: L + R already overflows 32 bits, and the
-		// difference times a width of 2.00 overflows it twice over.
-		int64_t l = frames[n * 2];
-		int64_t r = frames[n * 2 + 1];
-		int64_t sum = l + r;
-		int64_t d = ((r - l) * w) / 100;
-
-		int64_t out_l = (sum - d) / 2;
-		int64_t out_r = (sum + d) / 2;
-
-		if (out_l > INT32_MAX) {
-			out_l = INT32_MAX;
-		} else if (out_l < INT32_MIN) {
-			out_l = INT32_MIN;
-		}
-		if (out_r > INT32_MAX) {
-			out_r = INT32_MAX;
-		} else if (out_r < INT32_MIN) {
-			out_r = INT32_MIN;
-		}
-
-		frames[n * 2] = (int32_t)out_l;
-		frames[n * 2 + 1] = (int32_t)out_r;
+		int32_t out_l;
+		int32_t out_r;
+		sf_frame_3d(frames[n * 2], frames[n * 2 + 1], mode, &out_l, &out_r);
+		frames[n * 2] = out_l;
+		frames[n * 2 + 1] = out_r;
 	}
 }
 
@@ -2467,6 +2775,12 @@ void crossfeed_process(short *frames, int frame_count, int channels, int sample_
 	if (!cf_enabled || channels != 2 || frame_count <= 0 || !frames) {
 		return;
 	}
+	// A 3D soundfield does its own cross-ear work -- the Front mode IS a
+	// crossfeed, and Side trades on the opposite of one -- so the separate
+	// crossfeed steps aside rather than pulling the image back in.
+	if (soundfield_is_3d()) {
+		return;
+	}
 	crossfeed_prepare(sample_rate);
 
 	for (int n = 0; n < frame_count; n++) {
@@ -2501,6 +2815,9 @@ void crossfeed_process(short *frames, int frame_count, int channels, int sample_
 
 void crossfeed_process_s32(int32_t *frames, int frame_count, int channels, int sample_rate) {
 	if (!cf_enabled || channels != 2 || frame_count <= 0 || !frames) {
+		return;
+	}
+	if (soundfield_is_3d()) {
 		return;
 	}
 	crossfeed_prepare(sample_rate);
