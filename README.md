@@ -6,13 +6,13 @@
 
 ## 最新固件
 
-[v1.3.4-pinyin.1-netease.32 - 中文拼音输入法 + 网易云音乐（R1 测试版）](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.32)
+[v1.3.4-pinyin.1-netease.33 - 中文拼音输入法 + 网易云音乐（R1 测试版）](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.33)
 
 - 文件：`r1.upt`
 - 大小：45,291,520 字节
-- SHA-256：`04bf3d4320ba719bd364219746f332f62512f3d3573083ca5da9e6f0acc6c480`
-- 状态：登录、榜单 / 我喜欢的音乐 / 我的歌单、长按喜欢、六档音质（无损 FLAC / Hi-Res / 超清母带）、缓存显示与手动清理、500 首列表均已在实机（海贝 R1）验证；**.27 – .32 的改动尚未实机验证**：网易云首页改成方形磁贴与专属彩色图标、搜索分类（单曲 / 歌手 / 专辑 / 歌单）、我的音乐云盘、搜索历史、列表分页续加载、点歌即播、搜索页拼音候选条、声场 3D 模式（对侧 / 前方 / 广阔）、桌面浏览器 UA、上一首键设置。
-- 上一版：[v1.3.4-pinyin.1-netease.31](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.31)（.32 只是把网易云磁贴换成专属图标）；再往前 [v1.3.4-pinyin.1-netease.29](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.29)、[v1.3.4-pinyin.1-netease.28](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.28)、[v1.3.4-pinyin.1-netease.27](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.27)
+- SHA-256：`ea6f9f48ecc0a8a8460550a990159b86a5c18b6e63f6db9b763ab73c6509027c`
+- 状态：登录、榜单 / 我喜欢的音乐 / 我的歌单、长按喜欢、六档音质（无损 FLAC / Hi-Res / 超清母带）、缓存显示与手动清理、500 首列表均已在实机（海贝 R1）验证；**.27 – .33 的改动尚未实机验证**：网易云首页改成方形磁贴与专属彩色图标、搜索分类（单曲 / 歌手 / 专辑 / 歌单）、我的音乐云盘、搜索历史、列表分页只在滑到底时加载、点歌即播、搜索页拼音候选条、声场 3D 模式（对侧 / 前方 / 广阔）、桌面浏览器 UA、上一首键设置。
+- 上一版：[v1.3.4-pinyin.1-netease.32](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.32)（.33 = .32 + 播放后不再自动续加载列表）；再往前 [v1.3.4-pinyin.1-netease.31](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.31)、[v1.3.4-pinyin.1-netease.29](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.29)、[v1.3.4-pinyin.1-netease.28](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.28)、[v1.3.4-pinyin.1-netease.27](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.27)
 
 ## 主要功能
 
@@ -24,7 +24,7 @@
   - 每日推荐（登录后是个人化列表）、排行榜（全部榜单）、我喜欢的音乐、我的歌单（账号自己的与收藏的）、**我的音乐云盘**（需登录，按上传的原始音质播放，最容易听到 FLAC）。
   - 搜索顶部可切换**单曲 / 歌手 / 专辑 / 歌单**：歌手可进其歌曲列表，专辑可进曲目列表，歌单一键打开；换分类会用当前关键词自动重搜。
   - **最近搜索**：搜索过的关键词保存在设备上（最多 8 条，重复搜的会提到最前），在搜索框下方以词条列出，点一下即可重新搜索；标题右侧「清空」可一键清除记录。
-  - 歌曲列表**分页加载**：一页 100 首、一页一个请求，打开列表只等第一页；底部显示「继续上滑加载更多」，滑到底自动续下一页，最多累计 500 首。搜索、歌手、榜单、歌单、我喜欢的音乐、云盘都是这样。点歌播放时若列表还没加载完，余下的页在后台继续拉取并追加到队列末尾。
+  - 歌曲列表**分页加载**：一页 100 首、一页一个请求，打开列表只等第一页；底部显示「继续上滑加载更多」，**只有把列表滑到底才取下一批 100 首**（之后每滑到底一次再取 100 首），最多累计 500 首。搜索、歌手、榜单、歌单、我喜欢的音乐、云盘都是这样。点歌时不会在后台去取后面的页；之后滑出来加入列表的行会接到播放队列末尾，连续播放仍能播到它们。
   - 在任意歌曲列表**长按**一行可喜欢 / 取消喜欢。
   - 音质六档循环：标准 128k / 较高 192k / 极高 320k / 无损 FLAC / Hi-Res / 超清母带。账号或歌曲没有更高音源时服务端会自动降级并照常播放；无损及以上需要黑胶会员。
   - 缓存：边下载边播放，缓存写在 `.local/netease-cache`；网易云首页的「缓存」一行显示已用空间，点按确认后可手动清理。缓存会在关机 / 升级 / 恢复出厂时自动清空。
