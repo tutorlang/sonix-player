@@ -2352,7 +2352,7 @@ static void sf_prepare(int sample_rate) {
 		sf_w_q15 = sf_q15(1.0 + 1.30 * s);
 		sf_m_q15 = sf_q15(1.0 - 0.20 * s);
 		sf_k_q15 = sf_q15(0.75 * s);
-		level = 1.0 - 0.179 * s - 0.080 * s * s;
+		level = 1.0 + 0.140 * s + 0.208 * s * s;
 	} else if (mode == SOUNDFIELD_MODE_FRONT) {
 		// The same two cues at a speaker 30 degrees ahead: 0.35 ms and a 1.8 kHz
 		// head shadow, the centre lifted and the sides narrowed -- the
@@ -2360,7 +2360,7 @@ static void sf_prepare(int sample_rate) {
 		sf_w_q15 = sf_q15(1.0 - 0.40 * s);
 		sf_m_q15 = sf_q15(1.0 + 0.05 * s);
 		sf_k_q15 = sf_q15(1.00 * s);
-		level = 1.0 - 0.099 * s - 0.109 * s * s;
+		level = 1.0 + 0.067 * s + 0.194 * s * s;
 	} else if (mode == SOUNDFIELD_MODE_WIDE) {
 		// Wider sides plus the room: the side signal into the comb bank, the
 		// wet part added back to the side so the room grows around the
@@ -2368,7 +2368,7 @@ static void sf_prepare(int sample_rate) {
 		sf_w_q15 = sf_q15(1.0 + 0.75 * s);
 		sf_m_q15 = sf_q15(1.0 - 0.10 * s);
 		sf_g_q15 = sf_q15(0.80 * s);
-		level = 1.0 - 0.196 * s - 0.069 * s * s;
+		level = 1.0 + 0.156 * s + 0.202 * s * s;
 	} else {
 		sf_norm_q15 = 32768;
 		return;
