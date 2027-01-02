@@ -426,6 +426,36 @@ bool library_fav_toggle(const char *path, const char *name, const char *artist);
 // play has gone on long enough to count (playcount.h).
 void library_note_play(const char *path);
 
+// --- Listening statistics ---
+// Lifetime plays come from PLAY_COUNTS; dated plays come from PLAY_LOG, which
+// is written alongside it once the clock is known. `since` is a Unix time
+// (0 means all time). Output times are per-day seconds in OUTPUT_TIME.
+typedef enum {
+	LIBRARY_STAT_ARTIST,
+	LIBRARY_STAT_GENRE,
+	LIBRARY_STAT_ALBUM,
+	LIBRARY_STAT_FORMAT,
+} library_stat_t;
+
+typedef struct {
+	char name[128];
+	char path[384]; // a representative track, for its artwork
+	long plays;
+} library_stat_row_t;
+
+int library_stats_top(library_stat_t kind, long long since, library_stat_row_t *out, int max);
+bool library_stats_totals(long long since, long *plays, long *tracks, long *seconds);
+
+enum {
+	LIBRARY_OUTPUT_JACK,
+	LIBRARY_OUTPUT_BLUETOOTH,
+	LIBRARY_OUTPUT_WIRED_DAC,
+	LIBRARY_OUTPUT_BT_DAC,
+	LIBRARY_OUTPUT_COUNT,
+};
+void library_output_time_add(long long day, int output, long seconds);
+int library_output_time_top(long long since, int *outputs, long *seconds, int max);
+
 // The history of what the queue has played: one entry each time a track was
 // left, finished or skipped (playhistory.h), oldest first. Only the latest
 // LIBRARY_HISTORY_MAX are kept.

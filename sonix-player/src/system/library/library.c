@@ -95,6 +95,13 @@ static const char *const SCHEMA[] = {
 	// from MEDIA_TABLE like the favourites, so a rescan does not forget it.
 	"CREATE TABLE IF NOT EXISTS PLAY_COUNTS(path TEXT PRIMARY KEY, plays INT NOT NULL, last_played INT)",
 
+	// Dated copy of each counted play, for the Listening stats' time filters.
+	// Only written while the clock is known and trimmed to about a year.
+	"CREATE TABLE IF NOT EXISTS PLAY_LOG(path TEXT NOT NULL, played_at INT NOT NULL)",
+	// Real listening seconds per output per local day, for the output ranking.
+	"CREATE TABLE IF NOT EXISTS OUTPUT_TIME(day INT NOT NULL, output INT NOT NULL, seconds INT NOT NULL,"
+	" PRIMARY KEY(day, output))",
+
 	// Also local: every track the queue has played, one row each time, in the
 	// order it happened (the queue page's History). The title and artist are
 	// written down with the row, so a rescan, or the file going, does not take
@@ -209,6 +216,8 @@ static const char *const SCHEMA_INDEXES[] = {
 	// is a full table scan. One such scan goes unnoticed; a playlist asking for
 	// a name per entry is one per row.
 	"CREATE INDEX IF NOT EXISTS media_path_idx ON MEDIA_TABLE(path)",
+	// Listening stats time filter reads a range of dated plays.
+	"CREATE INDEX IF NOT EXISTS play_log_time_idx ON PLAY_LOG(played_at)",
 	// One album's tracks, told apart by album_key: the subqueries behind every
 	// album row (its cover, its artist, its year, when it arrived) are a
 	// range of this index rather than every track that shares the name. Year
@@ -1656,7 +1665,7 @@ static bool playlist_table(const char *name, char *out, size_t out_size);
 static const char *const KEPT_TABLES[] = {
 	"FAVOURITES",			"PLAYBACK_STATE",		"PLAYBACK_QUEUE", "PLAYBACK_QUEUE_STATE",
 	"PLAYBACK_QUEUE_QUERY", "PLAYBACK_QUEUE_ALBUM", "PLAYLIST_MIGRATION",   "PLAY_COUNTS",
-	"PLAY_HISTORY",
+	"PLAY_HISTORY", "PLAY_LOG", "OUTPUT_TIME",
 };
 
 // Copies one table from the attached damaged file. A table the damage reaches
@@ -2394,6 +2403,30 @@ bool library_fav_toggle(const char *path, const char *name, const char *artist) 
 	return now_favourite;
 }
 
+// A dated copy of a counted play, and the yearly trim. A play while the clock
+// is unknown is left out: it would be filed under 1970. With db_lock held.
+#define PLAY_LOG_KEEP_DAYS 400
+#define LIBRARY_CLOCK_VALID_AFTER 1577836800LL
+static void library_play_log_locked(const char *path) {
+	long long now = (long long)time(NULL);
+	if (now < LIBRARY_CLOCK_VALID_AFTER) {
+		return;
+	}
+	sqlite3_stmt *stmt = NULL;
+	if (sqlite3_prepare_v2(db, "INSERT INTO PLAY_LOG(path, played_at) VALUES(?1, ?2)", -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int64(stmt, 2, now);
+		sqlite3_step(stmt);
+		sqlite3_finalize(stmt);
+	}
+	stmt = NULL;
+	if (sqlite3_prepare_v2(db, "DELETE FROM PLAY_LOG WHERE played_at < ?1", -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_int64(stmt, 1, now - (long long)PLAY_LOG_KEEP_DAYS * 86400);
+		sqlite3_step(stmt);
+		sqlite3_finalize(stmt);
+	}
+}
+
 void library_note_play(const char *path) {
 	if (!path || !path[0]) {
 		return;
@@ -2420,10 +2453,148 @@ void library_note_play(const char *path) {
 			fprintf(stderr, "library: play of '%s' not counted: %s\n", path, sqlite3_errmsg(db));
 		} else if (sqlite3_changes(db) > 0) {
 			printf("library: play of '%s' counted\n", path);
+			library_play_log_locked(path);
 		}
 		sqlite3_finalize(stmt);
 	}
 	pthread_mutex_unlock(&db_lock);
+}
+
+// ---------------------------------------------------------------------------
+// Listening statistics. Read-only for the page (PLAY_COUNTS / PLAY_LOG against
+// the index); output time is accumulated by playcount.c and flushed here.
+// ---------------------------------------------------------------------------
+
+#define STAT_COLUMN(c) "(SELECT m." c " FROM MEDIA_TABLE m WHERE m.path = PC.path LIMIT 1)"
+
+static const char *stat_source(long long since) {
+	return since > 0 ? "(SELECT path, COUNT(*) AS plays FROM PLAY_LOG WHERE played_at >= ?1 GROUP BY path) PC"
+					 : "PLAY_COUNTS PC";
+}
+
+static const char *format_name(int format) {
+	switch (format) {
+	case FORMAT_WAV: return "WAV";
+	case FORMAT_MP3: return "MP3";
+	case FORMAT_FLAC: return "FLAC";
+	case FORMAT_OGG: return "Ogg Vorbis";
+	case FORMAT_DSD: return "DSD";
+	case FORMAT_AAC: return "AAC";
+	case FORMAT_OPUS: return "Opus";
+	case FORMAT_WAVPACK: return "WavPack";
+	case FORMAT_ALAC: return "ALAC";
+	case FORMAT_APE: return "APE";
+	default: return "?";
+	}
+}
+
+int library_stats_top(library_stat_t kind, long long since, library_stat_row_t *out, int max) {
+	if (!out || max <= 0) {
+		return 0;
+	}
+	const char *column = kind == LIBRARY_STAT_GENRE	? STAT_COLUMN("genre")
+						 : kind == LIBRARY_STAT_ALBUM	? STAT_COLUMN("album")
+						 : kind == LIBRARY_STAT_FORMAT ? STAT_COLUMN("format")
+													   : STAT_COLUMN("artist");
+	char sql[768];
+	snprintf(sql, sizeof(sql),
+			 "SELECT v, SUM(plays) AS n, path, MAX(plays) FROM (SELECT %s AS v, plays, path FROM %s)"
+			 " WHERE v IS NOT NULL AND v <> '' GROUP BY v ORDER BY n DESC LIMIT ?2",
+			 column, stat_source(since));
+	int count = 0;
+	pthread_mutex_lock(&db_lock);
+	sqlite3_stmt *stmt = NULL;
+	if (db && sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+		if (since > 0) {
+			sqlite3_bind_int64(stmt, 1, since);
+		}
+		sqlite3_bind_int(stmt, 2, max);
+		while (count < max && sqlite3_step(stmt) == SQLITE_ROW) {
+			if (kind == LIBRARY_STAT_FORMAT) {
+				snprintf(out[count].name, sizeof(out[count].name), "%s", format_name(sqlite3_column_int(stmt, 0)));
+			} else {
+				const unsigned char *text = sqlite3_column_text(stmt, 0);
+				snprintf(out[count].name, sizeof(out[count].name), "%s", text ? (const char *)text : "");
+			}
+			out[count].plays = (long)sqlite3_column_int64(stmt, 1);
+			const unsigned char *track = sqlite3_column_text(stmt, 2);
+			snprintf(out[count].path, sizeof(out[count].path), "%s", track ? (const char *)track : "");
+			count++;
+		}
+		sqlite3_finalize(stmt);
+	}
+	pthread_mutex_unlock(&db_lock);
+	return count;
+}
+
+bool library_stats_totals(long long since, long *plays, long *tracks, long *seconds) {
+	bool ok = false;
+	char sql[512];
+	snprintf(sql, sizeof(sql),
+			 "SELECT IFNULL(SUM(plays),0), COUNT(*), IFNULL(SUM(plays * IFNULL(" STAT_COLUMN("duration") ", 0)),0) FROM %s",
+			 stat_source(since));
+	pthread_mutex_lock(&db_lock);
+	sqlite3_stmt *stmt = NULL;
+	if (db && sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+		if (since > 0) {
+			sqlite3_bind_int64(stmt, 1, since);
+		}
+		if (sqlite3_step(stmt) == SQLITE_ROW) {
+			if (plays) {
+				*plays = (long)sqlite3_column_int64(stmt, 0);
+			}
+			if (tracks) {
+				*tracks = (long)sqlite3_column_int64(stmt, 1);
+			}
+			if (seconds) {
+				*seconds = (long)sqlite3_column_int64(stmt, 2);
+			}
+			ok = true;
+		}
+		sqlite3_finalize(stmt);
+	}
+	pthread_mutex_unlock(&db_lock);
+	return ok;
+}
+
+void library_output_time_add(long long day, int output, long seconds) {
+	if (seconds <= 0) {
+		return;
+	}
+	pthread_mutex_lock(&db_lock);
+	sqlite3_stmt *stmt = NULL;
+	if (db && sqlite3_prepare_v2(db,
+								 "INSERT INTO OUTPUT_TIME(day, output, seconds) VALUES(?1, ?2, ?3)"
+								 " ON CONFLICT(day, output) DO UPDATE SET seconds = seconds + excluded.seconds",
+								 -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_int64(stmt, 1, day);
+		sqlite3_bind_int(stmt, 2, output);
+		sqlite3_bind_int64(stmt, 3, seconds);
+		sqlite3_step(stmt);
+		sqlite3_finalize(stmt);
+	}
+	pthread_mutex_unlock(&db_lock);
+}
+
+int library_output_time_top(long long since, int *outputs, long *seconds, int max) {
+	int count = 0;
+	pthread_mutex_lock(&db_lock);
+	sqlite3_stmt *stmt = NULL;
+	if (db && sqlite3_prepare_v2(db,
+								 "SELECT output, SUM(seconds) AS s FROM OUTPUT_TIME WHERE day >= ?1"
+								 " GROUP BY output ORDER BY s DESC LIMIT ?2",
+								 -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_int64(stmt, 1, since);
+		sqlite3_bind_int(stmt, 2, max);
+		while (count < max && sqlite3_step(stmt) == SQLITE_ROW) {
+			outputs[count] = sqlite3_column_int(stmt, 0);
+			seconds[count] = (long)sqlite3_column_int64(stmt, 1);
+			count++;
+		}
+		sqlite3_finalize(stmt);
+	}
+	pthread_mutex_unlock(&db_lock);
+	return count;
 }
 
 void library_history_add(const char *path, const char *name, const char *artist, long long played_at) {

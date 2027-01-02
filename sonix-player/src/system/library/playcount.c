@@ -7,6 +7,8 @@
 #include "lvgl/lvgl.h"
 
 #include "src/system/audio/audio.h"
+#include "src/system/audio/usbaudio.h"
+#include "src/system/bluetooth/btreceiver.h"
 #include "src/system/lastfm/lastfm.h"
 #include "src/system/library/library.h"
 #include "src/system/listenbrainz/listenbrainz.h"
@@ -113,8 +115,61 @@ static void take_tags(void) {
 	copy_field(play.album, m->album);
 }
 
+// Listening seconds per output, summed in memory and written every few minutes
+// or when the output/day changes, so the card sees only a few small writes an
+// hour while music plays and none while it is stopped.
+#define OUTPUT_FLUSH_SECS 300
+static long output_pending;
+static int output_pending_kind = -1;
+static long long output_pending_day;
+
+static long long local_midnight(time_t now) {
+	struct tm local;
+	if (!localtime_r(&now, &local)) {
+		return (long long)now;
+	}
+	local.tm_hour = 0;
+	local.tm_min = 0;
+	local.tm_sec = 0;
+	return (long long)mktime(&local);
+}
+
+static void output_flush(void) {
+	if (output_pending > 0 && output_pending_kind >= 0) {
+		library_output_time_add(output_pending_day, output_pending_kind, output_pending);
+	}
+	output_pending = 0;
+}
+
+static void output_tick(bool playing) {
+	long long now = (long long)time(NULL);
+	int kind = -1;
+	if (btreceiver_is_streaming()) {
+		kind = LIBRARY_OUTPUT_BT_DAC;
+	} else if (playing) {
+		kind = usbaudio_active()			  ? LIBRARY_OUTPUT_WIRED_DAC
+			   : audio_output_is_bluetooth() ? LIBRARY_OUTPUT_BLUETOOTH
+											 : LIBRARY_OUTPUT_JACK;
+	}
+	if (kind < 0 || now < CLOCK_VALID_AFTER) {
+		output_flush();
+		return;
+	}
+	long long day = local_midnight((time_t)now);
+	if (kind != output_pending_kind || day != output_pending_day) {
+		output_flush();
+		output_pending_kind = kind;
+		output_pending_day = day;
+	}
+	output_pending += TICK_MS / 1000;
+	if (output_pending >= OUTPUT_FLUSH_SECS) {
+		output_flush();
+	}
+}
+
 static void tick_cb(lv_timer_t *timer) {
 	(void)timer;
+	output_tick(audio_get_status() == AUDIO_STATUS_PLAYING);
 	char file[512];
 	audio_get_current_file(file, sizeof(file));
 	bool playing = audio_get_status() == AUDIO_STATUS_PLAYING;

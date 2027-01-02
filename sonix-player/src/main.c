@@ -44,8 +44,6 @@
 #include "src/system/streaming/netease.h"
 #include "src/system/streaming/neteasecache.h"
 #include "src/system/remote/dlna.h"
-#include "src/system/gearboy/gbdb.h"
-#include "src/system/gearboy/gearboy.h"
 #include "src/system/remote/sonixlink.h"
 #include "src/system/core/panel.h"
 #include "src/system/streaming/podcastcache.h"
@@ -2185,7 +2183,6 @@ int main(int argc, char **argv) {
 	// device the two are the same (see how gui_cfg is filled in); on the
 	// simulator they are not, which is what makes the page testable without
 	// the device.
-	gbdb_set_root(gui_cfg.sd_root_path);
 
 	// Rows pointing into the stream caches are dropped once at boot: a cache
 	// file may be gone, and starring a streamed track goes to the account
