@@ -2496,11 +2496,28 @@ int library_stats_top(library_stat_t kind, long long since, library_stat_row_t *
 						 : kind == LIBRARY_STAT_ALBUM	? STAT_COLUMN("album")
 						 : kind == LIBRARY_STAT_FORMAT ? STAT_COLUMN("format")
 													   : STAT_COLUMN("artist");
-	char sql[768];
-	snprintf(sql, sizeof(sql),
-			 "SELECT v, SUM(plays) AS n, path, MAX(plays) FROM (SELECT %s AS v, plays, path FROM %s)"
-			 " WHERE v IS NOT NULL AND v <> '' GROUP BY v ORDER BY n DESC LIMIT ?2",
-			 column, stat_source(since));
+	char sql[1024];
+	// Artists and genres follow the library's own split rules: a track with
+	// ARTIST_LINK / GENRE_LINK rows contributes its plays to each linked name,
+	// and a track without links falls back to its raw tag. Without this the
+	// stats page would show a duet's combined tag as one artist.
+	const char *link_table = kind == LIBRARY_STAT_ARTIST ? "ARTIST_LINK"
+						   : kind == LIBRARY_STAT_GENRE ? "GENRE_LINK"
+														: NULL;
+	const char *link_col = kind == LIBRARY_STAT_ARTIST ? "artist" : "genre";
+	if (link_table) {
+		snprintf(sql, sizeof(sql),
+				 "SELECT v, SUM(plays) AS n, path, MAX(plays) FROM ("
+				 "SELECT COALESCE(l.%s, %s) AS v, PC.plays AS plays, PC.path AS path"
+				 " FROM %s PC LEFT JOIN %s l ON l.path = PC.path)"
+				 " WHERE v IS NOT NULL AND v <> '' GROUP BY v ORDER BY n DESC LIMIT ?2",
+				 link_col, column, stat_source(since), link_table);
+	} else {
+		snprintf(sql, sizeof(sql),
+				 "SELECT v, SUM(plays) AS n, path, MAX(plays) FROM (SELECT %s AS v, plays, path FROM %s)"
+				 " WHERE v IS NOT NULL AND v <> '' GROUP BY v ORDER BY n DESC LIMIT ?2",
+				 column, stat_source(since));
+	}
 	int count = 0;
 	pthread_mutex_lock(&db_lock);
 	sqlite3_stmt *stmt = NULL;
