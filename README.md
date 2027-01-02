@@ -6,13 +6,13 @@
 
 ## 最新固件
 
-[v1.3.4-pinyin.1-netease.34 - 中文拼音输入法 + 网易云音乐（R1 测试版）](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.34)
+[v1.3.4-pinyin.1-netease.35 - 中文拼音输入法 + 网易云音乐（R1 测试版）](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.35)
 
 - 文件：`r1.upt`
-- 大小：45,295,616 字节
-- SHA-256：`0844ea6f59e8f662139847a2917b94ba630c0e19b9b1930d6a5ad7c66e52b9b9`
-- 状态：登录、榜单 / 我喜欢的音乐 / 我的歌单、长按喜欢、六档音质（无损 FLAC / Hi-Res / 超清母带）、缓存显示与手动清理、500 首列表均已在实机（海贝 R1）验证；**.27 – .34 的改动尚未实机验证**：网易云首页改成方形磁贴与专属彩色图标、搜索分类（单曲 / 歌手 / 专辑 / 歌单）、我的音乐云盘、搜索历史、列表分页只在滑到底时加载、点歌即播、搜索页拼音候选条、声场 3D 模式（对侧 / 前方 / 广阔，ITD + 头影 + 耳廓共鸣 + 小房间混响）、桌面浏览器 UA、上一首键设置。
-- 上一版：[v1.3.4-pinyin.1-netease.33](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.33)（.34 = .33 + 声场 3D 加强）；再往前 [v1.3.4-pinyin.1-netease.32](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.32)、[v1.3.4-pinyin.1-netease.31](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.31)、[v1.3.4-pinyin.1-netease.29](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.29)、[v1.3.4-pinyin.1-netease.28](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.28)、[v1.3.4-pinyin.1-netease.27](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.27)
+- 大小：45,299,712 字节
+- SHA-256：`edaa7fb390196120df899bacc3511780d0b0a7e78a26add7a885b726c1a69972`
+- 状态：登录、榜单 / 我喜欢的音乐 / 我的歌单、长按喜欢、六档音质（无损 FLAC / Hi-Res / 超清母带）、缓存显示与手动清理、500 首列表均已在实机（海贝 R1）验证；**.27 – .35 的改动尚未实机验证**：网易云首页改成方形磁贴与专属彩色图标、搜索分类（单曲 / 歌手 / 专辑 / 歌单）、我的音乐云盘、搜索历史、列表分页只在滑到底时加载、点歌即播、搜索页拼音候选条、声场 3D 模式（对侧 / 前方 / 广阔，ITD + 头影 + 耳廓共鸣 + 小房间混响）、桌面浏览器 UA、上一首键设置。
+- 上一版：[v1.3.4-pinyin.1-netease.34](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.34)（.35 = .34 + 3D 鼓点失真修复）；再往前 [v1.3.4-pinyin.1-netease.33](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.33)、[v1.3.4-pinyin.1-netease.32](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.32)、[v1.3.4-pinyin.1-netease.31](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.31)、[v1.3.4-pinyin.1-netease.29](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.29)、[v1.3.4-pinyin.1-netease.28](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.28)、[v1.3.4-pinyin.1-netease.27](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.27)
 
 ## 主要功能
 
@@ -28,7 +28,7 @@
   - 在任意歌曲列表**长按**一行可喜欢 / 取消喜欢。
   - 音质六档循环：标准 128k / 较高 192k / 极高 320k / 无损 FLAC / Hi-Res / 超清母带。账号或歌曲没有更高音源时服务端会自动降级并照常播放；无损及以上需要黑胶会员。
   - 缓存：边下载边播放，缓存写在 `.local/netease-cache`；网易云首页的「缓存」一行显示已用空间，点按确认后可手动清理。缓存会在关机 / 升级 / 恢复出厂时自动清空。
-- **声场 3D**（音乐设置 → 声场）：宽幅（原立体声宽度，1.00 原样、最大 2.50）之外新增「对侧 / 前方 / 广阔」三种耳机 3D 模式，强度 0–100%（默认 80%）：对侧是 0.65 ms 跨耳延迟 + 头部阴影（两极点 1.4 kHz）的超立体声抵消，前方是 0.30 ms / 2.2 kHz 头影的交叉馈送，广阔是四条梳状 + 两条全通的小房间混响（约 0.6 s 尾音）；三种都带 0.4–3 kHz 耳廓共鸣与 120 Hz 以下低音补偿，开关前后的响度已拉平（不再「开了只是变小」）。开关打开时若宽度仍是 1.00 会自动设为 1.30；开启任一种 3D 模式时交叉馈送自动跳过。
+- **声场 3D**（音乐设置 → 声场）：宽幅（原立体声宽度，1.00 原样、最大 2.50）之外新增「对侧 / 前方 / 广阔」三种耳机 3D 模式，强度 0–100%（默认 80%）：对侧是 0.65 ms 跨耳延迟 + 头部阴影（两极点 1.4 kHz）的超立体声抵消，前方是 0.30 ms / 2.2 kHz 头影的交叉馈送，广阔是四条梳状 + 两条全通的小房间混响（约 0.6 s 尾音）；三种都带 0.4–3 kHz 耳廓共鸣与 120 Hz 以下低音补偿，开关前后的响度已拉平（不再「开了只是变小」）；3D 链在 1/4 满刻度上运算（12 dB 余量）并在出口带一级峰值限幅（上限 0.9 满刻度、约 40 ms 恢复），满刻度的音乐不会被削波，鼓点上也就没有那层刺啦声。开关打开时若宽度仍是 1.00 会自动设为 1.30；开启任一种 3D 模式时交叉馈送自动跳过。
 - **其他**：已移除 Tidal / Qobuz（原上游的入口、缓存、收藏、密钥均已删除）；播客、电台与 Last.fm 仍保留可用。
 - 其余功能沿用上游：常见音频格式（含 FLAC / APE / DSD / Opus 等）、蓝牙、Wi‑Fi、AirPlay / DLNA、封面歌词、电子书等。
 
