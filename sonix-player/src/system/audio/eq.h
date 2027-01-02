@@ -284,7 +284,11 @@ int mseb_preset_for_each(mseb_preset_cb_t cb, void *user);
 //    leaves it behind) and scales its whole output so that switching it on
 //    does not just sound quieter -- the level is matched to the signal with
 //    the module off. The strength slider (0..100 %) scales each mode depths;
-//    0 is the signal untouched. Width and the 3D modes are stereo PCM only --
+//    0 is the signal untouched. The 3D chain works at a quarter of full scale
+//    (12 dB of headroom, so its gains never saturate the 32-bit states) and
+//    ends in a peak limiter at 0.9 of full scale: a mastered track already at
+//    full scale would otherwise be clamped on every drum hit, and that clamp
+//    is heard as a harsh crackle. Width and the 3D modes are stereo PCM only --
 //    the original module bypasses itself for DSD/DoP too.
 // ---------------------------------------------------------------------------
 
