@@ -14,6 +14,21 @@
 - 状态：登录、榜单 / 我喜欢的音乐 / 我的歌单、长按喜欢、六档音质（无损 FLAC / Hi-Res / 超清母带）、缓存显示与手动清理、500 首列表均已在实机（海贝 R1）验证；**.27 – .42 的改动尚未实机验证**：网易云首页改成方形磁贴与专属彩色图标、搜索分类（单曲 / 歌手 / 专辑 / 歌单）、我的音乐云盘、搜索历史、列表分页只在滑到底时加载、点歌即播、搜索页拼音候选条、声场 3D 模式（对侧 / 前方 / 广阔，ITD + 头影 + 耳廓共鸣 + 小房间混响）、桌面浏览器 UA、上一首键设置、移除 GB/GBC 模拟器与听歌统计。
 - 上一版：[v1.3.4-pinyin.1-netease.41](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.41)（.42 = .41 + 修复听歌统计歌手/流派排行 SQL：数据源已带别名 `PC` 却又写了一次别名导致查询失败）；再往前 [v1.3.4-pinyin.1-netease.40](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.40)（.41 = .40 + 听歌统计的歌手/流派按曲库「拆分艺术家 / 拆分流派」设置拆分后分别累计）、[v1.3.4-pinyin.1-netease.39](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.39)（.40 = .39 + 移除 GB/GBC 模拟器，原位置改为听歌统计）、[v1.3.4-pinyin.1-netease.38](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.38)、[v1.3.4-pinyin.1-netease.37](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.37)、[v1.3.4-pinyin.1-netease.36](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.36)、[v1.3.4-pinyin.1-netease.35](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.35)、[v1.3.4-pinyin.1-netease.34](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.34)、[v1.3.4-pinyin.1-netease.33](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.33)、[v1.3.4-pinyin.1-netease.32](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.32)、[v1.3.4-pinyin.1-netease.31](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.31)、[v1.3.4-pinyin.1-netease.29](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.29)、[v1.3.4-pinyin.1-netease.28](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.28)、[v1.3.4-pinyin.1-netease.27](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.27)
 
+
+## 实机截图
+
+以下为海贝 R1 实机截图：
+
+| 网易云音乐 | 中文拼音搜索 | 听歌统计 |
+| --- | --- | --- |
+| <img src="docs/screenshots/netease-home.png" width="230" alt="网易云音乐首页" /> | <img src="docs/screenshots/search-pinyin.png" width="230" alt="中文拼音搜索" /> | <img src="docs/screenshots/listening-stats.png" width="230" alt="听歌统计" /> |
+| 网易云音乐首页（磁贴入口） | 中文拼音输入与候选词 | 听歌统计（时长 / 播放数 / 歌手排行） |
+
+| 流媒体 | 电子书阅读 |
+| --- | --- |
+| <img src="docs/screenshots/streaming.png" width="230" alt="流媒体入口" /> | <img src="docs/screenshots/ebook.png" width="230" alt="电子书阅读" /> |
+| 流媒体：网易云音乐 / 电台 / 播客 | 电子书阅读（中文字体正常显示） |
+
 ## 主要功能
 
 - **中文拼音排序**：歌手、歌名、专辑按拼音首字母与完整拼音排序，并归入 A–Z 索引条；已有媒体库第一次启动时会在后台自动重建排序键。
