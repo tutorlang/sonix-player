@@ -3,7 +3,7 @@
 > **This fork adds, on the HiBy R1 only** (see [README.md](README.md) for the
 > full list and the latest firmware): Chinese title sorting with A–Z pinyin
 > index, a Pinyin IME with a phrase dictionary, and NetEase Cloud Music --
-> QR sign-in, a tile home page, daily recommendations, charts, liked songs,
+> QR sign-in, a tile home page with its own tile artwork, daily recommendations, charts, liked songs,
 > playlists, the music cloud drive, search over songs / artists / albums /
 > playlists with a search history, lists paged a hundred at a time as they are
 > scrolled, six quality levels (128k up to 超清母带), on-the-fly caching with a

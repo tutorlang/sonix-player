@@ -6,20 +6,20 @@
 
 ## 最新固件
 
-[v1.3.4-pinyin.1-netease.31 - 中文拼音输入法 + 网易云音乐（R1 测试版）](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.31)
+[v1.3.4-pinyin.1-netease.32 - 中文拼音输入法 + 网易云音乐（R1 测试版）](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.32)
 
 - 文件：`r1.upt`
-- 大小：45,017,088 字节
-- SHA-256：`8e7f335cede6aaba07f8fc508a4f3d53cb312014368dea54480babaa463b6a19`
-- 状态：登录、榜单 / 我喜欢的音乐 / 我的歌单、长按喜欢、六档音质（无损 FLAC / Hi-Res / 超清母带）、缓存显示与手动清理、500 首列表均已在实机（海贝 R1）验证；**.27 – .31 的改动尚未实机验证**：网易云首页改成方形磁贴、搜索分类（单曲 / 歌手 / 专辑 / 歌单）、我的音乐云盘、搜索历史、列表分页续加载、点歌即播、搜索页拼音候选条、声场 3D 模式（对侧 / 前方 / 广阔）、桌面浏览器 UA、上一首键设置。
-- 上一版：[v1.3.4-pinyin.1-netease.29](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.29)（.31 = .30 的两项修复 + 声场 3D 模式；.30 因 GitHub 暂停本仓库 Actions 而未单独发布）；再往前 [v1.3.4-pinyin.1-netease.28](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.28)、[v1.3.4-pinyin.1-netease.27](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.27)
+- 大小：45,291,520 字节
+- SHA-256：`04bf3d4320ba719bd364219746f332f62512f3d3573083ca5da9e6f0acc6c480`
+- 状态：登录、榜单 / 我喜欢的音乐 / 我的歌单、长按喜欢、六档音质（无损 FLAC / Hi-Res / 超清母带）、缓存显示与手动清理、500 首列表均已在实机（海贝 R1）验证；**.27 – .32 的改动尚未实机验证**：网易云首页改成方形磁贴与专属彩色图标、搜索分类（单曲 / 歌手 / 专辑 / 歌单）、我的音乐云盘、搜索历史、列表分页续加载、点歌即播、搜索页拼音候选条、声场 3D 模式（对侧 / 前方 / 广阔）、桌面浏览器 UA、上一首键设置。
+- 上一版：[v1.3.4-pinyin.1-netease.31](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.31)（.32 只是把网易云磁贴换成专属图标）；再往前 [v1.3.4-pinyin.1-netease.29](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.29)、[v1.3.4-pinyin.1-netease.28](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.28)、[v1.3.4-pinyin.1-netease.27](https://github.com/tutorlang/sonix-player/releases/tag/v1.3.4-pinyin.1-netease.27)
 
 ## 主要功能
 
 - **中文拼音排序**：歌手、歌名、专辑按拼音首字母与完整拼音排序，并归入 A–Z 索引条；已有媒体库第一次启动时会在后台自动重建排序键。
 - **中文拼音键盘「中文（拼音）」**：全拼输入，候选条显示常用单字和词组（词库约 3.9 万条）；边打边出词，候选可翻页；空格或确认键自动选第一个候选；「中/英」一键切换；密码框自动按英文处理。
 - **网易云音乐（测试版）**：
-  - 首页为一页 2×3 的**方形磁贴**（与主菜单、音乐页同一套卡片，多出的一行滚动查看）：每日推荐、排行榜、我喜欢的音乐、我的歌单、搜索、我的音乐云盘、音质、缓存、网易云账号；后三块磁贴直接显示当前状态。
+  - 首页为一页 2×3 的**方形磁贴**（与主菜单、音乐页同一套卡片，多出的一行滚动查看），每块磁贴都有自己的彩色插画图标：每日推荐、排行榜、我喜欢的音乐、我的歌单、搜索、我的音乐云盘、音质、缓存、网易云账号；后三块磁贴直接显示当前状态。
   - 扫码登录（登录状态保存在设备上，重启后仍有效）。
   - 每日推荐（登录后是个人化列表）、排行榜（全部榜单）、我喜欢的音乐、我的歌单（账号自己的与收藏的）、**我的音乐云盘**（需登录，按上传的原始音质播放，最容易听到 FLAC）。
   - 搜索顶部可切换**单曲 / 歌手 / 专辑 / 歌单**：歌手可进其歌曲列表，专辑可进曲目列表，歌单一键打开；换分类会用当前关键词自动重搜。
