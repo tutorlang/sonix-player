@@ -2509,7 +2509,7 @@ int library_stats_top(library_stat_t kind, long long since, library_stat_row_t *
 		snprintf(sql, sizeof(sql),
 				 "SELECT v, SUM(plays) AS n, path, MAX(plays) FROM ("
 				 "SELECT COALESCE(l.%s, %s) AS v, PC.plays AS plays, PC.path AS path"
-				 " FROM %s PC LEFT JOIN %s l ON l.path = PC.path)"
+				 " FROM %s LEFT JOIN %s l ON l.path = PC.path)"
 				 " WHERE v IS NOT NULL AND v <> '' GROUP BY v ORDER BY n DESC LIMIT ?2",
 				 link_col, column, stat_source(since), link_table);
 	} else {
