@@ -262,24 +262,30 @@ int mseb_preset_for_each(mseb_preset_cb_t cb, void *user);
 //    sound reaches each ear, not only how loud. Width alone can only stretch
 //    the stereo picture inside the head; these three build a picture outside
 //    it, along the lines of the "Side / Front / Wide" choices on a phone's
-//    3D surround. All integer arithmetic, a few delay lines, no HRTF tables.
+//    3D surround. All integer arithmetic, a few delay lines, no HRTF tables:
+//    the head is a delay (the interaural time) and a two-pole low-pass (its
+//    shadow), with the ear canal's own band (0.4 to 3 kHz) lifted a little on
+//    the direct path as the pinna cue.
 //
 //      Side   pushes the image out to the ears: a wider side signal, the
-//             centre pulled back, and the opposite channel (delayed 0.40 ms,
-//             low-passed at 2.5 kHz) subtracted again -- a super-stereo
-//             cross-cancellation, so a hard-panned part leaves the head.
-//      Front  puts the stage in front: a light crossfeed (delayed 0.20 ms,
-//             low-passed at 1.2 kHz) with the centre lifted and the sides a
-//             little narrower -- the same reasoning as the crossfeed module,
-//             tuned to sit in front rather than to one side.
-//      Wide   surrounds: the side signal goes through three early reflections
-//             (9.7, 15.1, 22.3 ms, low-passed at 3.5 kHz, each quieter than
-//             the last) which are added back to the side, so the room around
-//             the listener is wider than the recording's.
+//             centre pulled back, and the opposite channel (delayed 0.65 ms,
+//             darkened at 1.4 kHz with two poles) subtracted again -- a
+//             super-stereo cross-cancellation, so a hard-panned part leaves
+//             the head.
+//      Front  puts the stage in front: a crossfeed built from the same two
+//             cues at a speaker 30 degrees ahead (0.30 ms, 2.2 kHz head
+//             shadow) with the centre lifted and the sides a little narrower.
+//      Wide   surrounds: the side signal runs into a small-room reverb --
+//             four damped combs (25.3, 31.1, 36.7, 41.9 ms) and two all-pass
+//             sections -- and the wet part is added back to the side, so the
+//             room around the listener is wider than the recording's.
 //
-//    The strength slider (0..100 %) scales each mode's depths; 0 is the
-//    signal untouched. Width and the 3D modes are stereo PCM only -- the
-//    original module bypasses itself for DSD/DoP too.
+//    Every mode also lifts the mid below 120 Hz a little (the side high-pass
+//    leaves it behind) and scales its whole output so that switching it on
+//    does not just sound quieter -- the level is matched to the signal with
+//    the module off. The strength slider (0..100 %) scales each mode depths;
+//    0 is the signal untouched. Width and the 3D modes are stereo PCM only --
+//    the original module bypasses itself for DSD/DoP too.
 // ---------------------------------------------------------------------------
 
 // The width is carried in hundredths, so it stays integer arithmetic all the
@@ -304,7 +310,7 @@ enum {
 #define SOUNDFIELD_STRENGTH_MIN 0
 #define SOUNDFIELD_STRENGTH_MAX 100
 #define SOUNDFIELD_STRENGTH_STEP 2
-#define SOUNDFIELD_STRENGTH_DEFAULT 60
+#define SOUNDFIELD_STRENGTH_DEFAULT 80
 
 void soundfield_set_enabled(bool enabled); // saved to config
 bool soundfield_get_enabled(void);

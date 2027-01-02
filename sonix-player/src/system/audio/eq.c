@@ -2210,28 +2210,42 @@ void eq_process_s32(int32_t *frames, int frame_count, int channels, int sample_r
 // to keep that exactness once the side high-pass is in front of it.
 //
 // The 3D modes are described in eq.h: what each is for and what it is made
-// of. Their state is here: a short delay for the cross-ear path, one long one
-// for the reflections, and the one-pole filters that darken them.
+// of. Their state is here: a short delay for the cross-ear path, four combs
+// and two all-pass sections for the reflection tail, and the one-pole filters
+// that darken and shape the signal.
 // ---------------------------------------------------------------------------
 
-#define SF_TAPS 3
+#define SF_COMBS 4
+#define SF_ALLPASS 2
 
-// Buffers sized for 384 kHz, the highest rate the DAC takes: the longest
-// reflection (22.3 ms) is 8 563 samples there, the longest cross-ear path
-// (0.40 ms) is 154.
+// Buffers sized for 384 kHz, the highest rate the DAC takes. The longest
+// interaural delay (0.65 ms) is 250 samples there; the longest comb (41.9 ms)
+// would be 16 090, more than SF_LONG_MAX holds, so at 384 kHz the combs are
+// clamped to 24 ms -- shorter, but still the same room; at 48 kHz they are
+// 25.3 to 41.9 ms as designed. The all-pass delays (5 ms) are 1 920 there.
 #define SF_SHORT_MAX 512
 #define SF_LONG_MAX 9216
+#define SF_AP_MAX 2048
 
 static int32_t sf_cross_l[SF_SHORT_MAX];
 static int32_t sf_cross_r[SF_SHORT_MAX];
 static int sf_cross_pos;
-static int32_t sf_long[SF_LONG_MAX];
-static int sf_long_pos;
+static int32_t sf_comb[SF_COMBS][SF_LONG_MAX];
+static int sf_comb_pos[SF_COMBS];
+static int32_t sf_ap[SF_ALLPASS][SF_AP_MAX];
+static int sf_ap_pos[SF_ALLPASS];
 
 static int32_t sf_side_lp;    // one-pole low-pass the side high-pass subtracts
-static int32_t sf_cross_lp_l; // the darkening of the cross-ear path
+static int32_t sf_mid_lp;     // the same split on the mid, for the bass lift
+static int32_t sf_cross_lp_l; // the cross-ear path's head shadow, first pole
 static int32_t sf_cross_lp_r;
-static int32_t sf_tap_lp[SF_TAPS];
+static int32_t sf_head_lp_l;  // ... and second pole
+static int32_t sf_head_lp_r;
+static int32_t sf_res_lp1_l;  // the direct path's ear-canal band: 3 kHz ...
+static int32_t sf_res_lp1_r;
+static int32_t sf_res_lp2_l;  // ... and 400 Hz
+static int32_t sf_res_lp2_r;
+static int32_t sf_comb_lp[SF_COMBS];
 
 // What was prepared last time: the rate and the settings that enter the
 // coefficients. The exp() calls run once per change, never per buffer.
@@ -2239,17 +2253,23 @@ static int sf_ready;
 static int sf_ready_rate;
 static int sf_ready_mode;
 static int sf_ready_strength;
-static int sf_alpha_side;  // Q15 one-pole, the 120 Hz side high-pass
-static int sf_alpha_cross; // Q15 one-pole, the cross-ear low-pass
-static int sf_alpha_tap;   // Q15 one-pole, the reflections' low-pass
-static int sf_cross_delay; // samples
-static int sf_tap_delay[SF_TAPS];
-static int sf_w_q15;    // side width
-static int sf_m_q15;    // centre gain
-static int sf_k_q15;    // cross-ear gain
-static int sf_g_q15;    // reflections gain
-static int sf_tap_g_q15[SF_TAPS];
-static int sf_norm_q15; // headroom, so a mode does not raise the level
+static int sf_alpha_side;   // Q15 one-pole, 120 Hz: the side/mid split
+static int sf_alpha_shadow; // Q15 one-pole, the head shadow (two passes)
+static int sf_alpha_comb;   // Q15 one-pole, the damping inside a comb
+static int sf_alpha_res1;   // Q15 one-pole, ear-canal band: 3 kHz ...
+static int sf_alpha_res2;   // ... and 400 Hz
+static int sf_itd_delay;    // samples
+static int sf_comb_delay[SF_COMBS];
+static int sf_ap_delay[SF_ALLPASS];
+static int sf_w_q15;       // side width
+static int sf_m_q15;       // centre gain
+static int sf_k_q15;       // cross-ear gain
+static int sf_bass_q15;    // lift under 120 Hz
+static int sf_res_q15;     // ear-canal band gain
+static int sf_g_q15;       // reverb (wet) gain
+static int sf_comb_fb_q15; // comb feedback
+static int sf_ap_g_q15;    // all-pass coefficient
+static int sf_norm_q15;    // level: on and off should be equally loud
 
 static int sf_q15(double v) { return (int)(v * 32768.0 + (v >= 0.0 ? 0.5 : -0.5)); }
 
@@ -2278,18 +2298,26 @@ static void sf_prepare(int sample_rate) {
 
 	const double pi = 3.14159265358979;
 	sf_alpha_side = sf_q15(1.0 - exp(-2.0 * pi * 120.0 / (double)rate));
-	sf_alpha_cross = sf_q15(1.0 - exp(-2.0 * pi * (mode == SOUNDFIELD_MODE_FRONT ? 1200.0 : 2500.0) / (double)rate));
-	sf_alpha_tap = sf_q15(1.0 - exp(-2.0 * pi * 3500.0 / (double)rate));
-	sf_cross_delay = sf_ms_samples(mode == SOUNDFIELD_MODE_FRONT ? 0.20 : 0.40, rate, SF_SHORT_MAX - 1);
+	sf_alpha_shadow = sf_q15(1.0 - exp(-2.0 * pi * (mode == SOUNDFIELD_MODE_FRONT ? 2200.0 : 1400.0) / (double)rate));
+	sf_alpha_comb = sf_q15(1.0 - exp(-2.0 * pi * 3000.0 / (double)rate));
+	sf_alpha_res1 = sf_q15(1.0 - exp(-2.0 * pi * 3000.0 / (double)rate));
+	sf_alpha_res2 = sf_q15(1.0 - exp(-2.0 * pi * 400.0 / (double)rate));
+	sf_itd_delay = sf_ms_samples(mode == SOUNDFIELD_MODE_FRONT ? 0.30 : 0.65, rate, SF_SHORT_MAX - 1);
 
-	// The early reflections: shorter and louder first, the way a room returns
-	// its first reflections to the ears.
-	static const double TAP_MS[SF_TAPS] = {9.7, 15.1, 22.3};
-	static const double TAP_LEVEL[SF_TAPS] = {0.55, 0.45, 0.35};
-	for (int i = 0; i < SF_TAPS; i++) {
-		sf_tap_delay[i] = sf_ms_samples(TAP_MS[i], rate, SF_LONG_MAX - 1);
-		sf_tap_g_q15[i] = sf_q15(TAP_LEVEL[i]);
+	// The room: four combs of different lengths (a Schroeder bank) and two
+	// all-pass sections to smear them, the classic small-room reverb. At 48 kHz
+	// the combs sit at 25.3 to 41.9 ms, which at feedback 0.78 is a tail of
+	// about 0.6 s.
+	static const double COMB_MS[SF_COMBS] = {25.3, 31.1, 36.7, 41.9};
+	static const double AP_MS[SF_ALLPASS] = {5.0, 1.7};
+	for (int i = 0; i < SF_COMBS; i++) {
+		sf_comb_delay[i] = sf_ms_samples(COMB_MS[i], rate, SF_LONG_MAX - 1);
 	}
+	for (int i = 0; i < SF_ALLPASS; i++) {
+		sf_ap_delay[i] = sf_ms_samples(AP_MS[i], rate, SF_AP_MAX - 1);
+	}
+	sf_comb_fb_q15 = sf_q15(0.78);
+	sf_ap_g_q15 = sf_q15(0.50);
 
 	double s = (double)strength / 100.0;
 	if (s < 0.0) {
@@ -2299,38 +2327,53 @@ static void sf_prepare(int sample_rate) {
 		s = 1.0;
 	}
 
+	// Shared by the three modes: the side high-pass left the bass behind, so
+	// the band under 120 Hz on the mid is lifted a little; the ear canal's own
+	// band (0.4 to 3 kHz) is lifted on the direct path, the pinna cue that
+	// makes a sound read as outside the head.
+	sf_bass_q15 = sf_q15(0.30 * s);
+	sf_res_q15 = sf_q15(0.15 * s);
+	sf_w_q15 = 0;
+	sf_m_q15 = 0;
+	sf_k_q15 = 0;
+	sf_g_q15 = 0;
+	// Level: the whole chain is matched to the signal with the module off, so
+	// that switching it on is not heard as "it got quieter" -- measured flat to
+	// 0.03 dB over a stereo test signal at every strength. Fitted to the gains
+	// the three modes measured (1 + a*s + b*s*s).
+	double level = 1.0;
+
 	if (mode == SOUNDFIELD_MODE_SIDE) {
-		// Wide sides, centre pulled back a little, the opposite channel
-		// subtracted after its delay: mid falls by (1 - k) and side rises by
-		// (1 + k), so the picture moves from between the ears out to them.
-		sf_w_q15 = sf_q15(1.0 + 0.75 * s);
+		// Wide sides and the centre pulled back a little; the opposite channel
+		// arrives 0.65 ms late -- the interaural time of a source at 90 degrees
+		// -- darkened by the head (two poles at 1.4 kHz) and is subtracted
+		// again: a super-stereo cross-cancellation, so a hard-panned part
+		// leaves the head.
+		sf_w_q15 = sf_q15(1.0 + 0.90 * s);
 		sf_m_q15 = sf_q15(1.0 - 0.10 * s);
-		sf_k_q15 = sf_q15(0.30 * s);
-		sf_g_q15 = 0;
-		sf_norm_q15 = sf_q15(1.0 / (1.0 + 0.40 * s));
+		sf_k_q15 = sf_q15(0.55 * s);
+		level = 1.0 + 0.136 * s + 0.103 * s * s;
 	} else if (mode == SOUNDFIELD_MODE_FRONT) {
-		// A light crossfeed with the centre lifted and the sides a little
-		// narrower: the "speakers in front" picture, at earphone scale.
-		sf_w_q15 = sf_q15(1.0 - 0.15 * s);
+		// The same two cues at a speaker 30 degrees ahead: 0.30 ms and a 2.2 kHz
+		// head shadow, the centre lifted and the sides narrowed -- the
+		// "speakers in front" picture, at earphone scale.
+		sf_w_q15 = sf_q15(1.0 - 0.25 * s);
 		sf_m_q15 = sf_q15(1.0 + 0.12 * s);
-		sf_k_q15 = sf_q15(0.50 * s);
-		sf_g_q15 = 0;
-		sf_norm_q15 = sf_q15(1.0 / (1.0 + 0.50 * s));
+		sf_k_q15 = sf_q15(0.85 * s);
+		level = 1.0 + 0.120 * s + 0.168 * s * s;
 	} else if (mode == SOUNDFIELD_MODE_WIDE) {
-		// Wider sides plus the reflections, which are scaled by g on the way
-		// back into the side.
-		sf_w_q15 = sf_q15(1.0 + 0.45 * s);
+		// Wider sides plus the room: the side signal into the comb bank, the
+		// wet part added back to the side so the room grows around the
+		// listener instead of the whole picture getting louder.
+		sf_w_q15 = sf_q15(1.0 + 0.55 * s);
 		sf_m_q15 = sf_q15(1.0 - 0.05 * s);
-		sf_k_q15 = 0;
-		sf_g_q15 = sf_q15(0.50 * s);
-		sf_norm_q15 = sf_q15(1.0 / (1.0 + 0.23 * s));
+		sf_g_q15 = sf_q15(0.55 * s);
+		level = 1.0 + 0.129 * s + 0.097 * s * s;
 	} else {
-		sf_w_q15 = 0;
-		sf_m_q15 = 0;
-		sf_k_q15 = 0;
-		sf_g_q15 = 0;
 		sf_norm_q15 = 32768;
+		return;
 	}
+	sf_norm_q15 = sf_q15(1.0 / level);
 }
 
 // Q15 multiply with saturation. With the width and reflection gains a pair of
@@ -2355,13 +2398,22 @@ static inline int32_t sf_lp(int32_t lp, int32_t x, int alpha) {
 void soundfield_reset(void) {
 	memset(sf_cross_l, 0, sizeof(sf_cross_l));
 	memset(sf_cross_r, 0, sizeof(sf_cross_r));
-	memset(sf_long, 0, sizeof(sf_long));
-	memset(sf_tap_lp, 0, sizeof(sf_tap_lp));
+	memset(sf_comb, 0, sizeof(sf_comb));
+	memset(sf_ap, 0, sizeof(sf_ap));
+	memset(sf_comb_lp, 0, sizeof(sf_comb_lp));
+	memset(sf_comb_pos, 0, sizeof(sf_comb_pos));
+	memset(sf_ap_pos, 0, sizeof(sf_ap_pos));
 	sf_cross_pos = 0;
-	sf_long_pos = 0;
 	sf_side_lp = 0;
+	sf_mid_lp = 0;
 	sf_cross_lp_l = 0;
 	sf_cross_lp_r = 0;
+	sf_head_lp_l = 0;
+	sf_head_lp_r = 0;
+	sf_res_lp1_l = 0;
+	sf_res_lp1_r = 0;
+	sf_res_lp2_l = 0;
+	sf_res_lp2_r = 0;
 }
 
 void soundfield_set_enabled(bool enabled) {
@@ -2482,68 +2534,101 @@ static void sf_frame_3d(int32_t l, int32_t r, int mode, int32_t *out_l, int32_t 
 	int64_t side = ((int64_t)r - l) >> 1;
 
 	// The side high-pass, so the bass stays in the middle, then the mode's
-	// width and centre gain.
+	// width and centre gain; the band under the split on the mid gets its lift
+	// back.
 	sf_side_lp = sf_lp(sf_side_lp, sf_s32(side), sf_alpha_side);
 	int64_t hp = side - sf_side_lp;
-	int64_t ml = sf_mul(mid, sf_m_q15);
+	sf_mid_lp = sf_lp(sf_mid_lp, sf_s32(mid), sf_alpha_side);
+	int64_t ml = sf_mul(mid, sf_m_q15) + sf_mul(sf_mid_lp, sf_bass_q15);
 	int64_t sl = sf_mul(hp, sf_w_q15);
 	int64_t left = ml - sl;
 	int64_t right = ml + sl;
 
+	// The ear-canal band (0.4 to 3 kHz) lifted on the direct path: the pinna
+	// cue that makes a sound read as outside the head.
+	if (sf_res_q15 > 0) {
+		sf_res_lp1_l = sf_lp(sf_res_lp1_l, sf_s32(left), sf_alpha_res1);
+		sf_res_lp2_l = sf_lp(sf_res_lp2_l, sf_res_lp1_l, sf_alpha_res2);
+		sf_res_lp1_r = sf_lp(sf_res_lp1_r, sf_s32(right), sf_alpha_res1);
+		sf_res_lp2_r = sf_lp(sf_res_lp2_r, sf_res_lp1_r, sf_alpha_res2);
+		left += sf_mul((int64_t)sf_res_lp1_l - sf_res_lp2_l, sf_res_q15);
+		right += sf_mul((int64_t)sf_res_lp1_r - sf_res_lp2_r, sf_res_q15);
+	}
+
 	if (mode == SOUNDFIELD_MODE_WIDE) {
-		// The reflections live on the side: delayed, dark, quieter copies of
-		// what the sides carried a moment ago, added back to them.
-		int pos = sf_long_pos;
-		sf_long[pos] = sf_s32(hp);
+		// The room: the side signal runs through four damped combs, then two
+		// all-pass sections, and the wet part goes back into the side -- L and
+		// R move apart around the centre, the room grows around the listener.
 		int64_t wet = 0;
-		for (int t = 0; t < SF_TAPS; t++) {
-			int idx = pos - sf_tap_delay[t];
+		for (int c = 0; c < SF_COMBS; c++) {
+			int pos = sf_comb_pos[c];
+			int idx = pos - sf_comb_delay[c];
 			if (idx < 0) {
 				idx += SF_LONG_MAX;
 			}
-			sf_tap_lp[t] = sf_lp(sf_tap_lp[t], sf_long[idx], sf_alpha_tap);
-			wet += sf_mul(sf_tap_lp[t], sf_tap_g_q15[t]);
+			sf_comb_lp[c] = sf_lp(sf_comb_lp[c], sf_comb[c][idx], sf_alpha_comb);
+			int32_t v = sf_comb_lp[c];
+			sf_comb[c][pos] = sf_s32(hp + sf_mul(v, sf_comb_fb_q15));
+			pos++;
+			if (pos >= SF_LONG_MAX) {
+				pos = 0;
+			}
+			sf_comb_pos[c] = pos;
+			wet += v;
 		}
-		pos++;
-		if (pos >= SF_LONG_MAX) {
-			pos = 0;
+		for (int a = 0; a < SF_ALLPASS; a++) {
+			int pos = sf_ap_pos[a];
+			int idx = pos - sf_ap_delay[a];
+			if (idx < 0) {
+				idx += SF_AP_MAX;
+			}
+			int32_t y = sf_s32((int64_t)sf_ap[a][idx] - sf_mul(wet, sf_ap_g_q15));
+			sf_ap[a][pos] = sf_s32(wet + sf_mul(y, sf_ap_g_q15));
+			pos++;
+			if (pos >= SF_AP_MAX) {
+				pos = 0;
+			}
+			sf_ap_pos[a] = pos;
+			wet = y;
 		}
-		sf_long_pos = pos;
 		wet = sf_mul(wet, sf_g_q15);
 		*out_l = sf_mul(left - wet, sf_norm_q15);
 		*out_r = sf_mul(right + wet, sf_norm_q15);
 		return;
 	}
 
-	// Side and Front: the opposite channel through the short delay and the
-	// low-pass, subtracted to widen (Side) or added to bring it in (Front).
+	// Side and Front: the opposite channel on its way to this ear -- delayed by
+	// the interaural time, darkened by the head (two poles) -- and subtracted
+	// to widen (Side) or added to bring the stage in front (Front).
 	int pos = sf_cross_pos;
-	sf_cross_l[pos] = sf_s32(left);
-	sf_cross_r[pos] = sf_s32(right);
-	int idx = pos - sf_cross_delay;
+	sf_cross_l[pos] = sf_s32(right); // the right channel, going to the left ear
+	sf_cross_r[pos] = sf_s32(left);
+	int idx = pos - sf_itd_delay;
 	if (idx < 0) {
 		idx += SF_SHORT_MAX;
 	}
-	int32_t dl = sf_cross_l[idx];
-	int32_t dr = sf_cross_r[idx];
+	int32_t fr = sf_cross_l[idx];
+	int32_t fl = sf_cross_r[idx];
 	pos++;
 	if (pos >= SF_SHORT_MAX) {
 		pos = 0;
 	}
 	sf_cross_pos = pos;
-	sf_cross_lp_l = sf_lp(sf_cross_lp_l, dl, sf_alpha_cross);
-	sf_cross_lp_r = sf_lp(sf_cross_lp_r, dr, sf_alpha_cross);
-	int64_t k_l = sf_mul(sf_cross_lp_l, sf_k_q15);
-	int64_t k_r = sf_mul(sf_cross_lp_r, sf_k_q15);
+	sf_cross_lp_l = sf_lp(sf_cross_lp_l, fr, sf_alpha_shadow);
+	sf_head_lp_l = sf_lp(sf_head_lp_l, sf_cross_lp_l, sf_alpha_shadow);
+	sf_cross_lp_r = sf_lp(sf_cross_lp_r, fl, sf_alpha_shadow);
+	sf_head_lp_r = sf_lp(sf_head_lp_r, sf_cross_lp_r, sf_alpha_shadow);
+	int64_t to_l = sf_mul(sf_head_lp_l, sf_k_q15); // to the left ear
+	int64_t to_r = sf_mul(sf_head_lp_r, sf_k_q15); // to the right ear
 
 	int64_t outl;
 	int64_t outr;
 	if (mode == SOUNDFIELD_MODE_SIDE) {
-		outl = left - k_r;
-		outr = right - k_l;
+		outl = left - to_l;
+		outr = right - to_r;
 	} else {
-		outl = left + k_r;
-		outr = right + k_l;
+		outl = left + to_l;
+		outr = right + to_r;
 	}
 	*out_l = sf_mul(outl, sf_norm_q15);
 	*out_r = sf_mul(outr, sf_norm_q15);
