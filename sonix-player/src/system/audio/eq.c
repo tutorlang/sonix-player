@@ -2291,6 +2291,16 @@ static void sf_prepare(int sample_rate) {
 	if (sf_ready && sf_ready_rate == rate && sf_ready_mode == mode && sf_ready_strength == strength) {
 		return;
 	}
+	if (sf_ready && sf_ready_mode != mode) {
+		// The delay lines are shared between the modes -- the room in Wide, the
+		// early reflections in Side -- so whatever the old mode left behind has
+		// to go before the new one reads it.
+		memset(sf_comb, 0, sizeof(sf_comb));
+		memset(sf_comb_lp, 0, sizeof(sf_comb_lp));
+		memset(sf_comb_pos, 0, sizeof(sf_comb_pos));
+		memset(sf_ap, 0, sizeof(sf_ap));
+		memset(sf_ap_pos, 0, sizeof(sf_ap_pos));
+	}
 	sf_ready = 1;
 	sf_ready_rate = rate;
 	sf_ready_mode = mode;
@@ -2307,16 +2317,20 @@ static void sf_prepare(int sample_rate) {
 	// The room: four combs of different lengths (a Schroeder bank) and two
 	// all-pass sections to smear them, the classic small-room reverb. At 48 kHz
 	// the combs sit at 25.3 to 41.9 ms, which at feedback 0.82 is a tail of
-	// about 0.85 s.
+	// about 0.85 s. Side uses the same four delay lines as a dry early-
+	// reflection cluster instead (9.3 to 27.1 ms, no feedback): the first
+	// reflections off the side walls are what put the picture beside the ears.
+	int side_mode = (mode == SOUNDFIELD_MODE_SIDE);
 	static const double COMB_MS[SF_COMBS] = {25.3, 31.1, 36.7, 41.9};
+	static const double SIDE_REFL_MS[SF_COMBS] = {9.3, 14.1, 19.7, 27.1};
 	static const double AP_MS[SF_ALLPASS] = {5.0, 1.7};
 	for (int i = 0; i < SF_COMBS; i++) {
-		sf_comb_delay[i] = sf_ms_samples(COMB_MS[i], rate, SF_LONG_MAX - 1);
+		sf_comb_delay[i] = sf_ms_samples(side_mode ? SIDE_REFL_MS[i] : COMB_MS[i], rate, SF_LONG_MAX - 1);
 	}
 	for (int i = 0; i < SF_ALLPASS; i++) {
 		sf_ap_delay[i] = sf_ms_samples(AP_MS[i], rate, SF_AP_MAX - 1);
 	}
-	sf_comb_fb_q15 = sf_q15(0.82);
+	sf_comb_fb_q15 = sf_q15(side_mode ? 0.0 : 0.82);
 	sf_ap_g_q15 = sf_q15(0.50);
 
 	double s = (double)strength / 100.0;
@@ -2352,7 +2366,8 @@ static void sf_prepare(int sample_rate) {
 		sf_w_q15 = sf_q15(1.0 + 1.30 * s);
 		sf_m_q15 = sf_q15(1.0 - 0.20 * s);
 		sf_k_q15 = sf_q15(0.75 * s);
-		level = 1.0 + 0.140 * s + 0.208 * s * s;
+		sf_g_q15 = sf_q15(0.70 * s); // the early reflections around the ears
+		level = 1.0 + 0.150 * s + 0.252 * s * s;
 	} else if (mode == SOUNDFIELD_MODE_FRONT) {
 		// The same two cues at a speaker 30 degrees ahead: 0.35 ms and a 1.8 kHz
 		// head shadow, the centre lifted and the sides narrowed -- the
@@ -2686,8 +2701,30 @@ static void sf_frame_3d(int32_t l, int32_t r, int mode, int32_t *out_l, int32_t 
 	int64_t outl;
 	int64_t outr;
 	if (mode == SOUNDFIELD_MODE_SIDE) {
-		outl = left - to_l;
-		outr = right - to_r;
+		// The first reflections off the side walls: the side signal comes back
+		// 9 to 27 ms later (no feedback, so a cluster and not a tail) and joins
+		// the side, on top of the super-stereo cancellation -- that is what puts
+		// the picture beside the ears instead of inside the head.
+		int64_t wet = 0;
+		for (int c = 0; c < SF_COMBS; c++) {
+			int cpos = sf_comb_pos[c];
+			int cidx = cpos - sf_comb_delay[c];
+			if (cidx < 0) {
+				cidx += SF_LONG_MAX;
+			}
+			sf_comb_lp[c] = sf_lp(sf_comb_lp[c], sf_comb[c][cidx], sf_alpha_comb);
+			int32_t v = sf_comb_lp[c];
+			sf_comb[c][cpos] = sf_s32(hp);
+			cpos++;
+			if (cpos >= SF_LONG_MAX) {
+				cpos = 0;
+			}
+			sf_comb_pos[c] = cpos;
+			wet += v;
+		}
+		wet = sf_mul(wet, sf_g_q15);
+		outl = left - to_l - wet;
+		outr = right - to_r + wet;
 	} else {
 		outl = left + to_l;
 		outr = right + to_r;

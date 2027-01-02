@@ -268,10 +268,13 @@ int mseb_preset_for_each(mseb_preset_cb_t cb, void *user);
 //    the direct path as the pinna cue.
 //
 //      Side   pushes the image out to the ears: a wider side signal, the
-//             centre pulled back, and the opposite channel (delayed 0.75 ms,
+//             centre pulled back, the opposite channel (delayed 0.75 ms,
 //             darkened at 1.2 kHz with two poles) subtracted again -- a
 //             super-stereo cross-cancellation, so a hard-panned part leaves
-//             the head.
+//             the head -- plus the side signal coming back 9.3 to 27.1 ms
+//             later as four dry early reflections (no feedback): the first
+//             reflections off the side walls, which is what places the picture
+//             beside the ears rather than only stretching it.
 //      Front  puts the stage in front: a crossfeed built from the same two
 //             cues at a speaker 30 degrees ahead (0.35 ms, 1.8 kHz head
 //             shadow) with the centre lifted and the sides narrowed more.
