@@ -175,9 +175,10 @@ typedef struct {
 } result_t;
 
 // The song list on screen is read a page at a time: the first page when it
-// opens, the next one when it is scrolled to its end (or when playback needs
-// the rest of it). list_source is what the list is, kept as the job that asked
-// for its first page so the following pages can ask for the same list again.
+// opens, the next one only when it is scrolled to its end -- never on its own,
+// and not when a row is played. list_source is what the list is, kept as the
+// job that asked for its first page so the following pages can ask for the
+// same list again.
 #define LIST_PAGE 100
 
 static job_t list_source;
@@ -185,8 +186,9 @@ static bool list_more;	  // the last page came back full: another may follow
 static bool list_loading; // a page is on its way
 static lv_obj_t *list_footer;
 // True while the playing queue is the list on screen (play_now() made it so).
-// Pages that arrive afterwards are then added to the queue as well, so playback
-// starts at once and still runs on through the whole list.
+// Pages that the user scrolls into view afterwards are then added to the queue
+// as well, so the queue grows with the list instead of stopping at the rows
+// that were loaded when a row was played.
 static bool queue_is_list;
 
 static void play_now(int index);
@@ -197,9 +199,9 @@ static unsigned list_serial;
 
 // --- the worker -------------------------------------------------------------
 
-// The jobs wait in a small ring, not in one slot: playback starting asks for a
-// page of the list right behind its own job, and a single slot would let the
-// second overwrite the first.
+// The jobs wait in a small ring, not in one slot: a page of the list can be
+// asked for right behind a play job, and a single slot would let the second
+// overwrite the first.
 #define JOB_SLOTS 8
 static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t job_ready = PTHREAD_COND_INITIALIZER;
@@ -617,9 +619,10 @@ static void fill_list(void) {
 	lv_obj_set_hidden(list_empty, list_count != 0);
 }
 
-// Asks for the next page of the list on screen. Called when the list is
-// scrolled to its end, and again after each page while playback waits for the
-// whole list.
+// Asks for the next page of the list on screen. Called only when the list is
+// scrolled to its end: a page is never fetched on its own any more, so playing
+// a row (or reaching the end of the rows loaded so far) waits for the user to
+// ask for the rest by scrolling down again.
 static void list_load_more(void) {
 	if (!list_more || list_loading || list_count >= NETEASE_MAX_TRACKS) {
 		return;
@@ -1127,17 +1130,15 @@ static void queue_extend_from_list(void) {
 	}
 }
 
-// A page that arrived after playback began: its rows join the queue, and while
-// the queue is the list on screen the remaining pages keep coming on their own
-// so that playing through the list does not stop at what happened to be loaded.
+// A page that arrived after playback began: its rows join the queue, so
+// playing through the list reaches them. The pages still to come stay with the
+// user: the list fetches the next one only when it is scrolled to its end
+// again (see list_scrolled_cb()).
 static void list_continue_after_append(void) {
 	if (!queue_is_list) {
 		return;
 	}
 	queue_extend_from_list();
-	if (queue_is_list && list_more && list_count < NETEASE_MAX_TRACKS && !list_loading) {
-		list_load_more();
-	}
 }
 
 static void play_now(int index) {
@@ -1329,11 +1330,9 @@ static void result_cb(void *user) {
 		device_state_play_list_ordered(paths, queue_count, start);
 		player_refresh_now_playing();
 		switch_screen(player_screen);
-		// Playback is running: the pages of the list still to come are asked
-		// for now, one at a time, and added to the queue as they arrive.
-		if (queue_is_list && list_more && list_count < NETEASE_MAX_TRACKS && !list_loading) {
-			list_load_more();
-		}
+		// The pages of the list still to come are not asked for here: the list
+		// fetches one only when scrolled to its end, and those rows then join
+		// the queue as the next page arrives (queue_extend_from_list()).
 		break;
 	}
 	case JOB_ENSURE:
